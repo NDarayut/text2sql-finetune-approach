@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Data & datasets (large, downloaded separately)
+data/
+!data/.gitkeep
+
+# Model checkpoints & training artifacts
+checkpoints/
+*.safetensors
+*.bin
+*.gguf
+*.pt
+
+# Vector index storage
+chroma_db/
+*.chroma/
+
+# Eval results (can be large; keep structure, not content)
+eval/results/*
+!eval/results/.gitkeep
+
+# Env / secrets
+.env
+*.env
+secrets.yaml
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
