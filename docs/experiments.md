@@ -24,7 +24,11 @@ Running record of what's been implemented, what's been run, and decisions made a
 
 ## Phase 2 — Offline indexing
 
-(not started)
+- [x] `src/schema_index/embedding_index.py` — column embedding index (Chroma + off-the-shelf `BAAI/bge-small-en-v1.5`, LitE-SQL's document/query templates), `example_query_index.py`, `domain_knowledge_index.py`
+- [x] `src/execution/sql_analysis.py` — sqlglot-based referenced-table/column extraction, used both for retrieval verification here and (later) the repair loop's hallucination check
+- [x] Verify (`src/schema_index/build_and_verify.py`): indexed 11 BIRD databases, retrieval on a 30-question random sample (top-k=25, off-the-shelf embedding model, **no fine-tuning yet**) scored **73.3% Strict Recall Rate** (all gold columns retrieved) and **91.3% mean Non-Strict Recall**. For comparison, LitE-SQL's HN-SupCon-*fine-tuned* retriever reports 96.71% SRR on full BIRD-dev at the same top-25 setting — so there's a real, expected gap to close in Phase 5. Misses were concentrated in a few patterns worth watching: PK/FK-style id columns (`driverid`, `player_api_id`), oddly-named columns (`gsoffered`, `rnp`), and columns needed for filtering that don't share vocabulary with the question (`status`, `birth_date`).
+- [x] Example-query index and domain-knowledge index smoke-tested on a 200-question BIRD slice — both retrieve clearly on-topic hits (verified by inspection, not a numeric metric, since there's no "gold" example/evidence-retrieval target to score against)
+- Important note recorded in `domain_knowledge_index.py`: BIRD's `evidence` field is already handed to you per-question in the benchmark payload — there's nothing to retrieve for BIRD at inference time. The domain-knowledge index is real infrastructure for Spider 2.0-Snow (which does not hand you evidence and needs its per-project docs indexed instead) and a minor few-shot-phrasing aid elsewhere, not a load-bearing BIRD component.
 
 ## Phase 3 — Orchestrator
 
