@@ -35,7 +35,17 @@ bash scripts/download_spider1.sh
 
 ## Running a benchmark
 
-(Filled in as `eval/runner.py` lands in Phase 1 — see `docs/experiments.md` for the running log of what's implemented so far.)
+The harness and both SQLite-backed benchmarks (BIRD, Spider 1.0) are verified working end to end. There's no real prediction pipeline yet (Phases 2-5), so for now `eval/runner.py` only supports a trivial or oracle `predict_fn` for sanity-checking — real model-backed predictions land as later phases complete.
+
+```python
+from eval.runner import run_benchmark, trivial_baseline
+from src.execution.sqlite_adapter import SQLiteExecutor
+
+ex = SQLiteExecutor("data/bird/dev_20240627/dev_databases")
+run_id = run_benchmark("bird", "data/bird", ex, predict_fn=trivial_baseline, sample_size=20)
+```
+
+Results land in `eval/results/<run_id>/` as `predictions.jsonl` (per-question) and `summary.json` (aggregate EX/latency).
 
 ## Dashboard
 

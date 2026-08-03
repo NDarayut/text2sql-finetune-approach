@@ -4,20 +4,23 @@ Running record of what's been implemented, what's been run, and decisions made a
 
 ## Phase 0 — Environment & data acquisition
 
-- [ ] `uv` env created (Python 3.12, chosen over 3.10 because `chromadb`'s `onnxruntime` dependency has no cp310 wheel for the pinned version)
-- [ ] Dependencies installed (`uv sync`)
-- [ ] BIRD dev set downloaded (`scripts/download_bird.sh`)
-- [ ] Spider 1.0 downloaded (`scripts/download_spider1.sh`)
-- [ ] Spider 2.0-Snow: Snowflake account provisioned, sample DBs loaded (`scripts/setup_spider2_snow.md`)
-- [ ] Verify: trivial query executes against one BIRD db and one Spider 1.0 db
+- [x] `uv` env created (Python 3.12, chosen over 3.10 because `chromadb`'s `onnxruntime` dependency has no cp310 wheel for the pinned version)
+- [x] Dependencies installed (`uv sync`) — verified `torch` (2.11.0+cu130, CUDA available), `transformers`, `vllm`, `streamlit` all import cleanly
+- [x] `src/execution/sqlite_adapter.py` + `schema_introspection.py` verified against a synthetic SQLite DB (table/column listing, query execution, sample-value extraction all correct)
+- [x] BIRD dev set downloaded (`scripts/download_bird.sh`) — 1,534 questions, 95 databases, 2.1GB. Script updated to auto-extract the nested `dev_databases.zip` and drop the `__MACOSX` artifact.
+- [x] Spider 1.0 downloaded (`scripts/download_spider1.sh`) — 1,034 dev questions, 166 databases, 973MB
+- [ ] Spider 2.0-Snow: Snowflake account provisioned, sample DBs loaded (`scripts/setup_spider2_snow.md`) — needs your Snowflake credentials, not automatable
+- [x] Verify: real end-to-end runs against both BIRD and Spider 1.0 (see Phase 1 below — same verification covers both)
 
 ## Phase 1 — Eval harness
 
 - [x] `eval/harness/types.py`, `loaders.py` (BIRD, Spider 1.0, Spider 2.0-Snow), `scoring.py` (exact + relaxed EX)
 - [x] `eval/runner.py` with pluggable `predict_fn`, trivial-baseline default
-- [ ] Verify: trivial baseline (`SELECT 1`) run against a BIRD sample scores near-0% EX with no crashes
+- [x] Verify: end-to-end smoketest against a synthetic DB — trivial baseline (`SELECT 1`) scored 0/2 EX, an oracle predictor (gold SQL echoed back) scored 2/2 EX, confirming loading → prediction → execution → scoring → result-writing all work correctly
+- [x] Verify against real data: BIRD-dev (n=20) — oracle 20/20, trivial baseline 2/20 (not a bug: 2 gold answers legitimately evaluate to a single row with value `1`, e.g. a COUNT and a rate, so `SELECT 1` coincidentally matches — confirms scoring compares actual values, not query text). Spider 1.0-dev (n=20) — oracle 20/20, trivial baseline 0/20.
 - Note: Spider 2.0-Snow's relaxed-match scorer (`scoring.py::relaxed_match_ex`) is a best-effort reimplementation — replace with the upstream Spider2 repo's official scorer once cloned, per the note in that file.
 - Note: `loaders.load_spider2_snow` assumes a `spider2-snow.jsonl` manifest shape that needs confirming against the actual xlang-ai/Spider2 repo layout once cloned.
+- Note: Spider 2.0-Snow acquisition (Snowflake account + data loading) is the one piece of Phase 0 still open, and needs you to run through `scripts/setup_spider2_snow.md` yourself since it requires your own credentials.
 
 ## Phase 2 — Offline indexing
 
