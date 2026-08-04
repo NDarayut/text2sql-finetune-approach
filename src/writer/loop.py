@@ -15,6 +15,8 @@ backbone's per-question latency budget.
 
 from __future__ import annotations
 
+from collections import Counter
+
 from src.execution.base import SQLExecutor
 from src.execution.schema_introspection import DatabaseSchema
 from src.llm.client import LLMClient, call_json
@@ -68,6 +70,60 @@ def explore(
     return summary, calls
 
 
+def _result_signature(result) -> tuple:
+    """Order-independent multiset of result rows -- the same equality BIRD's
+    scorer uses (eval/harness/scoring.exact_match_ex), so two candidates 'agree'
+    here exactly when they would score identically."""
+    return tuple(sorted(Counter(tuple(row) for row in result.rows).items()))
+
+
+def self_consistent_sql(
+    client: LLMClient,
+    executor: SQLExecutor,
+    schema: DatabaseSchema,
+    messages: list[dict],
+    n_samples: int,
+    temperature: float,
+) -> tuple[str, int, str]:
+    """Draws n independent samples and returns the SQL whose executed result
+    the most samples agree on.
+
+    Replaces sequential self-correction for small backbones. Measured on the
+    stratified 44: 61% of questions exhausted all three refine rounds and
+    *none* of those were correct, i.e. the retry path converts at 0% -- a 7B
+    asked to fix its own query mostly re-emits a variant of the same wrong
+    one. Independent samples exploit the diversity the model does have rather
+    than the self-assessment it does not, and voting on the executed result
+    (not the SQL text) means syntactically different but semantically
+    equivalent queries reinforce each other.
+
+    Ties break toward the earliest sample, which is the lowest-temperature-like
+    draw in practice. Non-executing candidates are dropped before voting, so a
+    query that errors can never win.
+    """
+    counts: Counter = Counter()
+    by_signature: dict[tuple, str] = {}
+    calls = 0
+    for i in range(n_samples):
+        parsed, c = call_json(client, messages, temperature=temperature if i else 0.0)
+        calls += c
+        sql = _extract_sql(parsed)
+        if not sql:
+            continue
+        sql, _ = fix_misquoted_identifiers(sql, schema)
+        result = executor.execute(sql, db_id=schema.db_id)
+        if not result.success:
+            continue
+        signature = _result_signature(result)
+        counts[signature] += 1
+        by_signature.setdefault(signature, sql)
+
+    if not counts:
+        return "", calls, "no_executable_candidate"
+    signature, votes = counts.most_common(1)[0]
+    return by_signature[signature], calls, f"vote:{votes}/{n_samples}"
+
+
 def run_writer(
     client: LLMClient,
     executor: SQLExecutor,
@@ -77,7 +133,11 @@ def run_writer(
     evidence: str | None = None,
     embedding_index: SchemaEmbeddingIndex | None = None,
     max_rounds: int = 3,
+    self_consistency_n: int = 1,
+    self_consistency_temperature: float = 0.6,
 ) -> WriterResult:
+    """self_consistency_n > 1 replaces the sequential refine loop with n
+    independent samples voted on by executed result (see self_consistent_sql)."""
     stage_trace: list[str] = []
     total_calls = 0
 
@@ -90,6 +150,20 @@ def run_writer(
     )
     total_calls += calls
     stage_trace.append(f"explore:{'ran' if 'no exploration' not in exploration_summary else 'skipped'}")
+
+    if self_consistency_n > 1:
+        messages = prompts.sql_generation_prompt(
+            question, evidence, final_schema, guidance_tips, exploration_summary, None, value_docs
+        )
+        sql, calls, note = self_consistent_sql(
+            client, executor, schema, messages, self_consistency_n, self_consistency_temperature
+        )
+        total_calls += calls
+        stage_trace.append(f"self_consistency:{note}")
+        return WriterResult(
+            sql=sql, confirmed=bool(sql), num_llm_calls=total_calls,
+            num_exploration_rounds=1, stage_trace=stage_trace,
+        )
 
     feedback: str | None = None
     last_sql = ""

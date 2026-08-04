@@ -75,7 +75,13 @@ class VLLMClient(LLMClient):
         return LLMResponse(text=text, num_calls=1)
 
 
-def call_json(client: LLMClient, messages: list[dict], retries: int = 1, max_tokens: int = 1536) -> tuple[dict | list | None, int]:
+def call_json(
+    client: LLMClient,
+    messages: list[dict],
+    retries: int = 1,
+    max_tokens: int = 1536,
+    temperature: float = 0.0,
+) -> tuple[dict | list | None, int]:
     """Chat call that expects a JSON response, with one retry (reminding the
     model to respond with JSON only) on a parse failure. Returns
     (parsed_json_or_None, num_llm_calls_made) -- callers should have a
@@ -94,7 +100,7 @@ def call_json(client: LLMClient, messages: list[dict], retries: int = 1, max_tok
                     "Respond with ONLY a single valid JSON object, no other text.",
                 }
             ]
-        response = client.chat(msgs, temperature=0.0, max_tokens=max_tokens, json_mode=True)
+        response = client.chat(msgs, temperature=temperature, max_tokens=max_tokens, json_mode=True)
         try:
             return parse_json_response(response.text), calls
         except Exception as e:

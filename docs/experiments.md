@@ -224,11 +224,45 @@ Deviations, and their cost:
 4. **"Verification" is weaker than the name.** Profiling executes hypothesis queries and passes results to synthesis as text, but nothing ever *rejects* a hypothesis — it is evidence-gathering feeding a final LLM judgement, not hypothesis elimination.
 5. **7B AWQ backbone** vs the paper's frontier-scale validation.
 
+### Adapting the loop for a 7B backbone
+
+Every Phase 4 failure has the same shape: **the pipeline asks the 7B for a judgement it cannot make.** "Explore only if unsure" → always claims sure. "Is your own answer right?" → CONFIRM rejects, then never recovers. "Fix your previous attempt" → re-emits a variant of the same wrong query. Conversely, the three changes that helped were all deterministic replacements for model judgement (PK/FK auto-injection, regex identifier repair, removing the EXPLORE opt-out). Working principle: **strip judgement calls, replace with mechanism.**
+
+Two structural experiments followed from that, both on the same stratified 44 with EXPLORE forced:
+
+| Config | EX | Avg LLM calls |
+|---|---|---|
+| 3-round refine loop (current default) | 22.7% (10/44) | 9.39 |
+| single round (no retries) | 18.2% (8/44) | 7.66 |
+| self-consistency, n=3 samples voted by executed result | 16.7% (7/42, partial) | 8.57 |
+
+**The refine loop is weakly positive** (+2 questions for ~23% more compute) — not the pure waste the 0/27 exhaustion figure suggested in isolation, since that figure only counts questions that *reached* exhaustion.
+
+**Self-consistency did not help, and the reason is the important part.** Voting 3 independent samples (temperature 0.6) on their executed result — `src/writer/loop.py::self_consistent_sql`, which votes on the row multiset, the same equality BIRD's scorer uses — scored 7/42 against the refine loop's 8/42 on identical questions. The diagnostic is the vote spread: **23 of 42 questions were unanimous 3/3**, and only 7 of those 23 were correct.
+
+That is the key structural fact about this backbone: **its errors are systematic, not stochastic.** The model does not sample its way to the right answer and then get outvoted — it is confidently and repeatably wrong in the same way. Self-consistency, majority voting, and reranking all assume errors are random and independent; none of them can work here. It also explains, retrospectively, why *every* inference-time intervention this phase converted to roughly nothing: six ways of improving schema recall, wider/narrower schemas, better retrieval, more rounds, fewer rounds, sampling. The pipeline is not leaving accuracy on the table through a fixable orchestration mistake.
+
 **This is the strongest available argument for Phase 5.** The remaining levers are (a) making the models better at this specific decision (LitE-SQL fine-tuning — note the retriever training alone won't do it, since retrieval recall is already not the limiter; the *writer* and the linking decision are what need it), and (b) better semantic-linking prompting, which is cheap to try but unlikely to yield 2x. The pipeline scaffolding is now measured, debugged, and at its ceiling for untrained 7B backbones.
 
 **Open and now well-characterized: `final_schema` recall inside the H-V loop.** With 50% EX available on questions where recall is complete and 3% where it isn't, and retrieval recall now demonstrably *not* the limiter, the loss is in the loop's own pruning/synthesis stages deciding to drop columns. That, rather than any further writer-side work, is the highest-leverage target — and it's a per-stage recall measurement, not a guess, that should drive the next change. Phase 5's HN-SupCon retriever training remains motivated but is now known to be insufficient on its own for this failure mode.
 
-Caveat carried forward: n=50 over a single database (`california_schools`) is a small, non-diverse sample; treat 24% as directional. The full 1,534-question run should be re-run only once the recall issue above is addressed, since the last attempt was killed for showing no movement.
+Caveat carried forward: n=44-50 is a small sample; treat these numbers as directional. The full 1,534-question run is worth doing once, as a headline figure, after Phase 5 training — not before, since the last attempt was killed for showing no movement.
+
+## Phase 4 → Phase 5 handoff
+
+**Current state: 22.7% BIRD EX** (stratified 44 across all 11 dev databases; 20.5% before EXPLORE was made mandatory). Config: description-enriched retrieval, H-V orchestrator with narrowing synthesis, 3-round refine writer with mandatory EXPLORE, deterministic identifier repair.
+
+**What is settled, and should not be re-litigated without new evidence:**
+- Retrieval is not the limiter (6 experiments). Bigger embedding models lose to description-enriched bge-small (5 models tried, incl. Qwen3-Embedding).
+- Schema recall is necessary but not sufficient — a complete schema still yields ~20%.
+- Inference-time orchestration is at its ceiling; the backbone's errors are systematic, so voting/sampling/reranking cannot rescue them.
+- The writer is the binding constraint.
+
+**Phase 5 plan, revised from the original by the above:**
+1. Train the **writer**, not the retriever (the original plan's retriever-first ordering is contraindicated by the recall results).
+2. SFT on BIRD train split through the existing pipeline, then execution-feedback RFT/DPO — the executor and scorer already exist to generate the reward signal.
+3. The specific capability to target is what the loop demonstrably lacks: turning an execution error or a wrong result into a *materially different* query rather than a variant of the same one.
+4. Re-measure the orchestrator A/B after training. It currently costs 2.3x latency for no net EX, and that trade may change against a trained writer — it is a Phase 6 matrix cell, not a settled question.
 
 - [ ] **Separate, unaddressed finding — EXPLORE is being skipped.** Nearly every trace shows `explore:skipped`, so the writer guesses categorical encodings instead of checking them (e.g. `Virtual = 'Yes'` when the real encoding is likely `'T'`/`'F'`). This is a reasoning/grounding gap rather than a mechanical bug, deliberately not patched during the bug hunt above. Likely a real source of wrong-but-executes-cleanly answers, and a candidate lever once the schema-linking issue above is resolved.
 

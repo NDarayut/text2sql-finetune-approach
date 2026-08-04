@@ -22,6 +22,8 @@ def make_predict_fn(
     use_orchestrator: bool = True,
     recall_safety_top_k: int = 0,
     narrow_synthesis_columns: bool = True,
+    max_rounds: int = 3,
+    self_consistency_n: int = 1,
 ):
     """Returns a predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace).
 
@@ -65,6 +67,8 @@ def make_predict_fn(
             question=question.question,
             evidence=question.evidence,
             embedding_index=embedding_index,
+            max_rounds=max_rounds,
+            self_consistency_n=self_consistency_n,
         )
         total_calls += writer_result.num_llm_calls
         trace += writer_result.stage_trace
