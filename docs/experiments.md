@@ -118,6 +118,10 @@ Identical accuracy, but only 3 of the 10 correct answers overlap. Splitting by r
 | e5-base + descriptions | 40.0% | 80.8% |
 | **bge-small (unchanged) + descriptions** | **46.0%** | **84.4%** |
 
+A later check added `Qwen/Qwen3-Embedding-0.6B` (instruction-tuned, 1024-dim, and the model family LitE-SQL's `Instruct:` query template is actually designed for, making it the most promising candidate on paper): **16.0% SRR at top-25**, the worst of any model tried. Verified it was loaded correctly rather than accepting the number — `pooling_mode=lasttoken`, normalized, 1024-dim, documents left un-prefixed per Qwen's spec — so this is a real result, not a misconfiguration. Note the device is irrelevant to this measurement (CPU vs GPU changes speed, not the vectors), so it needs no GPU time to reproduce.
+
+Plausible explanation for the whole pattern: these documents are 3 lines long. Large instruction-tuned embedders earn their benchmark margins on long passages and complex instructions, while bge-small is trained for exactly this short symmetric matching. Capacity is not the scarce resource — document content is, which is why descriptions beat every model swap.
+
 Upgrading the embedding model was tried first and helped far less — **bge-large scored worse than bge-small** — while adding the descriptions to the same 33M model more than tripled SRR at zero extra inference cost. Column names in BIRD are often opaque abbreviations (`EdOpsName`, `NumTstTakr`, `StatusType`) sharing no tokens with how a question phrases the concept; the description text is what closes that vocabulary gap. Also note the LitE-SQL `Instruct:` query template beat BGE's own native prefix *once descriptions were present* (46% vs 18% SRR at k=25), having lost without them — so the paper's template was right and an early "prefix mismatch" hypothesis was wrong.
 
 Implemented as `src/execution/bird_descriptions.py`, wired into `introspect_sqlite` (populating `description` + a new `value_description` field) and into the indexed document. Production index rebuilt: **SRR 14% → 44%, NSR 59.8% → 83.2%** at top-25.
