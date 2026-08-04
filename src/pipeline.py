@@ -21,6 +21,7 @@ def make_predict_fn(
     embedding_index: SchemaEmbeddingIndex | None = None,
     use_orchestrator: bool = True,
     recall_safety_top_k: int = 0,
+    narrow_synthesis_columns: bool = True,
 ):
     """Returns a predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace).
 
@@ -47,6 +48,7 @@ def make_predict_fn(
                 evidence=question.evidence,
                 embedding_index=embedding_index,
                 recall_safety_top_k=recall_safety_top_k,
+                narrow_synthesis_columns=narrow_synthesis_columns,
             )
             final_schema = linking.final_schema
             total_calls += linking.num_llm_calls

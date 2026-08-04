@@ -179,7 +179,21 @@ def global_synthesis(
     hypotheses: list[TableHypothesis],
     observations: list[ProfilingObservation],
     key_columns: dict[str, set[str]],
+    narrow_columns: bool = True,
 ) -> tuple[dict[str, list[str]], int]:
+    """narrow_columns=False keeps synthesis's *table* selection but retains
+    every column semantic linking proposed for those tables.
+
+    Per-stage recall measurement (fixed 50-question BIRD sample) attributes the
+    loop's recall loss almost entirely to its two narrowing stages -- SRR runs
+    84% after pruning, 52% after semantic linking, 40% after synthesis, while
+    pruning itself barely loses anything. Synthesis's column-level narrowing
+    therefore costs 12pp of SRR, and a gold column dropped here is
+    unrecoverable (measured: 50% EX when final_schema is complete, 3% when it
+    isn't). Choosing which tables are in play is the part of synthesis that
+    reads on the profiling observations; dropping individual columns within an
+    already-relevant table is the part that is expensive when wrong.
+    """
     messages = prompts.global_synthesis_prompt(
         question, evidence, _summarize_hypotheses(hypotheses), _summarize_profiling(observations)
     )
@@ -191,7 +205,10 @@ def global_synthesis(
         for table, columns in raw.items():
             if table not in valid_columns:
                 continue
-            kept = {c for c in columns if c in valid_columns[table]} if isinstance(columns, list) else set()
+            if narrow_columns:
+                kept = {c for c in columns if c in valid_columns[table]} if isinstance(columns, list) else set()
+            else:
+                kept = set(valid_columns[table])
             kept |= key_columns.get(table, set()) & valid_columns[table]  # never let synthesis drop PK/FK columns
             if kept:
                 final_schema[table] = sorted(kept)
@@ -265,6 +282,7 @@ def run_schema_linking(
     embedding_index: SchemaEmbeddingIndex | None = None,
     embedding_top_k: int = 25,
     recall_safety_top_k: int = 0,
+    narrow_synthesis_columns: bool = True,
 ) -> SchemaLinkingResult:
     """Runs the full H-V loop for one question against one database.
 
@@ -299,7 +317,10 @@ def run_schema_linking(
     observations = parallel_data_profiling(executor, schema.db_id, hypotheses)
     stage_trace.append(f"profiling:{len(observations)} queries executed")
 
-    final_schema, calls = global_synthesis(client, question, evidence, hypotheses, observations, key_columns)
+    final_schema, calls = global_synthesis(
+        client, question, evidence, hypotheses, observations, key_columns,
+        narrow_columns=narrow_synthesis_columns,
+    )
     total_calls += calls
     stage_trace.append(f"synthesis:{sum(len(v) for v in final_schema.values())} columns in final schema")
 

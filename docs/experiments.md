@@ -145,6 +145,38 @@ Full trajectory on the fixed 50-question sample: **14% → 24%** (7 → 12 corre
 
 Rejected on measurement (kept in tree, documented, default-off): the recall safety net (16% @k=15, 12% @k=40) and embedding-model upgrades (bge-base/large both worse than description-enriched bge-small).
 
+### Where inside the loop the recall is lost
+
+Per-stage gold-column recall, same 50 questions (`_per_stage_recall`, orchestrator only):
+
+| Stage | NSR | SRR |
+|---|---|---|
+| retrieval (top-25) | 83.2% | 44.0% |
+| after dual-pathway pruning | 94.1% | **84.0%** |
+| after semantic linking | 83.1% | **52.0%** |
+| after global synthesis | 77.5% | **40.0%** |
+
+**Pruning is not the problem** — it keeps whole tables, so 84% SRR survives it. The loss is in the two column-narrowing stages: semantic linking **−32pp**, global synthesis **−12pp**. The loop reaches the right *tables* nearly always and then discards the right *columns* within them.
+
+**Tested the obvious fix: don't let synthesis narrow columns.** Added `narrow_synthesis_columns` (keeps synthesis's table selection, retains every column semantic linking proposed). Result: **22.0% EX vs 24.0%** narrow — a one-question difference, i.e. noise, and nowhere near the +12pp of recall it recovers. Default left at `True`.
+
+### The equilibrium (why this pipeline is stuck at ~20-24%)
+
+Every attempt this phase to trade precision for recall landed in the same place:
+
+| Intervention | Recall effect | EX |
+|---|---|---|
+| baseline (after bug fixes + value docs) | SRR 40% | 24% |
+| recall safety net @k=15 | SRR 36→42% | 16% |
+| recall safety net @k=40 | higher still | 12% |
+| description-enriched retrieval | retrieval SRR 14→44% | 20% (no change) |
+| no synthesis column-narrowing | SRR 40→52% | 22% |
+| no orchestrator at all | recall 100% by construction | 20% |
+
+Recall can be bought at will and **none of it converts**. That rules out the whole tradeoff-tuning space: the limitation is not where the precision/recall operating point sits, it's the *quality of the linking decision itself* — a 7B model deciding which columns a question needs. Widening its output just adds noise; narrowing it drops answers.
+
+**This is the strongest available argument for Phase 5.** The remaining levers are (a) making the models better at this specific decision (LitE-SQL fine-tuning — note the retriever training alone won't do it, since retrieval recall is already not the limiter; the *writer* and the linking decision are what need it), and (b) better semantic-linking prompting, which is cheap to try but unlikely to yield 2x. The pipeline scaffolding is now measured, debugged, and at its ceiling for untrained 7B backbones.
+
 **Open and now well-characterized: `final_schema` recall inside the H-V loop.** With 50% EX available on questions where recall is complete and 3% where it isn't, and retrieval recall now demonstrably *not* the limiter, the loss is in the loop's own pruning/synthesis stages deciding to drop columns. That, rather than any further writer-side work, is the highest-leverage target — and it's a per-stage recall measurement, not a guess, that should drive the next change. Phase 5's HN-SupCon retriever training remains motivated but is now known to be insufficient on its own for this failure mode.
 
 Caveat carried forward: n=50 over a single database (`california_schools`) is a small, non-diverse sample; treat 24% as directional. The full 1,534-question run should be re-run only once the recall issue above is addressed, since the last attempt was killed for showing no movement.
