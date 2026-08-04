@@ -179,6 +179,25 @@ Every attempt this phase to trade precision for recall landed in the same place:
 
 Recall can be bought at will and **none of it converts**. That rules out the whole tradeoff-tuning space: the limitation is not where the precision/recall operating point sits, it's the *quality of the linking decision itself* — a 7B model deciding which columns a question needs. Widening its output just adds noise; narrowing it drops answers.
 
+### Stratified validation across all 11 BIRD-dev databases
+
+Every number above came from the first 50 BIRD questions, which are all `california_schools`. Re-ran on a stratified sample (4 questions × 11 databases, seed 0; `run_benchmark` gained a `questions=` parameter since `sample_size` takes a prefix and therefore a single database).
+
+**20.5% EX (9/44)**, against 24% on `california_schools` alone — the headline generalizes, and 20-24% is the honest current range. Accuracy is strikingly flat per database (1/4 on eight of eleven), which marks this as a systematic pipeline limit rather than a few pathological schemas. The three scoring 0/4 (`card_games`, `financial`, `formula_1`) are among the widest.
+
+**This corrected a conclusion drawn from the single-database sample.** Per-stage recall on the stratified sample:
+
+| Stage | SRR (california_schools) | SRR (11 DBs) |
+|---|---|---|
+| retrieval | 44.0% | 63.6% |
+| after pruning | 84.0% | **88.6%** |
+| after semantic linking | 52.0% | **79.5%** |
+| after global synthesis | 40.0% | **38.6%** |
+
+Pruning is genuinely innocent — it survives even 14-table schemas (`formula_1`) at 88.6% SRR, so an initial worry that it was over-pruning wide databases was unfounded. But the dominant loss **moves**: semantic linking costs 32pp on `california_schools` and only 9pp across the spread, while global synthesis costs 12pp there and **41pp** across the spread. On the representative sample, synthesis is the single biggest destroyer of recall.
+
+That made the earlier `narrow_synthesis_columns=False` result (22% vs 24%, dismissed as noise) worth rerunning, since it had been measured on the one database where synthesis wasn't the main problem. Rerun on the stratified sample: **9/44 both ways** (one question gained, one lost). Even where synthesis destroys 41pp of recall, not narrowing converts to zero EX.
+
 **This is the strongest available argument for Phase 5.** The remaining levers are (a) making the models better at this specific decision (LitE-SQL fine-tuning — note the retriever training alone won't do it, since retrieval recall is already not the limiter; the *writer* and the linking decision are what need it), and (b) better semantic-linking prompting, which is cheap to try but unlikely to yield 2x. The pipeline scaffolding is now measured, debugged, and at its ceiling for untrained 7B backbones.
 
 **Open and now well-characterized: `final_schema` recall inside the H-V loop.** With 50% EX available on questions where recall is complete and 3% where it isn't, and retrieval recall now demonstrably *not* the limiter, the loss is in the loop's own pruning/synthesis stages deciding to drop columns. That, rather than any further writer-side work, is the highest-leverage target — and it's a per-stage recall measurement, not a guess, that should drive the next change. Phase 5's HN-SupCon retriever training remains motivated but is now known to be insufficient on its own for this failure mode.

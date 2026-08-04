@@ -45,13 +45,23 @@ def run_benchmark(
     split: str = "dev",
     sample_size: int | None = None,
     run_name: str | None = None,
+    questions: list[Question] | None = None,
 ) -> str:
+    """questions, when given, is evaluated as-is instead of loading the split.
+
+    sample_size takes a prefix, which on BIRD-dev means a single database
+    (the first 89 questions are all california_schools) -- passing an explicit
+    list is how a stratified, multi-database sample gets evaluated.
+    """
     if benchmark not in LOADERS:
         raise ValueError(f"Unknown benchmark {benchmark!r}; expected one of {list(LOADERS)}")
 
-    questions = LOADERS[benchmark](data_dir, split) if benchmark != "spider2-snow" else LOADERS[benchmark](data_dir)
-    if sample_size is not None:
-        questions = questions[:sample_size]
+    if questions is None:
+        questions = (
+            LOADERS[benchmark](data_dir, split) if benchmark != "spider2-snow" else LOADERS[benchmark](data_dir)
+        )
+        if sample_size is not None:
+            questions = questions[:sample_size]
 
     run_id = f"{run_name or 'run'}_{benchmark}_{uuid.uuid4().hex[:8]}"
     run_dir = RESULTS_ROOT / run_id
