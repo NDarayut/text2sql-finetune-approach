@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from src.execution.base import SQLExecutor
+from src.execution.bird_descriptions import load_bird_descriptions
 from src.execution.sqlite_adapter import SQLiteExecutor
 
 
@@ -19,6 +20,7 @@ class ColumnInfo:
     dtype: str
     is_primary_key: bool = False
     description: str | None = None      # from benchmark-provided column descriptions, if any
+    value_description: str | None = None  # benchmark-provided description of the column's encoding/valid values
     sample_values: list = field(default_factory=list)
 
 
@@ -37,6 +39,8 @@ class DatabaseSchema:
 
 def introspect_sqlite(executor: SQLiteExecutor, db_id: str, sample_rows: int = 3) -> DatabaseSchema:
     schema = DatabaseSchema(db_id=db_id)
+    # empty for benchmarks that ship no description CSVs (e.g. Spider) -- see bird_descriptions
+    descriptions = load_bird_descriptions(str(executor.db_root), db_id)
     for table_name in executor.list_tables(db_id=db_id):
         table = TableInfo(name=table_name)
 
@@ -44,7 +48,16 @@ def introspect_sqlite(executor: SQLiteExecutor, db_id: str, sample_rows: int = 3
         for row in col_result.rows:
             # cid, name, type, notnull, dflt_value, pk
             _, name, dtype, _notnull, _default, pk = row
-            table.columns.append(ColumnInfo(name=name, dtype=dtype or "unknown", is_primary_key=bool(pk)))
+            col_desc, val_desc = descriptions.get((table_name.lower(), name.lower()), ("", ""))
+            table.columns.append(
+                ColumnInfo(
+                    name=name,
+                    dtype=dtype or "unknown",
+                    is_primary_key=bool(pk),
+                    description=col_desc or None,
+                    value_description=val_desc or None,
+                )
+            )
 
         fk_result = executor.execute(f"PRAGMA foreign_key_list('{table_name}')", db_id=db_id, row_limit=None)
         for row in fk_result.rows:

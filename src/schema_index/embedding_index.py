@@ -51,7 +51,11 @@ class SchemaEmbeddingIndex:
         ids, documents, metadatas = [], [], []
         for table in schema.tables:
             for col in table.columns:
-                value_desc = ", ".join(str(v) for v in col.sample_values[:3]) if col.sample_values else None
+                # benchmark-provided value docs (what the encoding *means*) beat raw sampled
+                # values (three arbitrary rows) when both exist -- see bird_descriptions
+                value_desc = col.value_description or (
+                    ", ".join(str(v) for v in col.sample_values[:3]) if col.sample_values else None
+                )
                 doc = format_document(table.name, col.name, col.description, value_desc)
                 ids.append(f"{schema.db_id}::{table.name}::{col.name}")
                 documents.append(doc)

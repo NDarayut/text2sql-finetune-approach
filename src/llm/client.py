@@ -1,0 +1,116 @@
+"""Unified backbone client interface, backed by a vLLM OpenAI-compatible
+server (`vllm serve ...`, see scripts/serve_orchestrator.sh).
+
+Kept as a thin `requests`-based client rather than pulling in the `openai`
+SDK: the orchestrator/writer only ever need chat-completion-in,
+text/JSON-out, and this keeps the dependency surface unchanged from Phase 0-2.
+
+Both the orchestrator (Qwen2.5-7B-Instruct) and writer (Qwen2.5-Coder-7B-
+Instruct) backbones are served this way, on separate GPUs/ports, so the same
+client class works for either role -- only base_url/model differ.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+import requests
+
+
+@dataclass
+class LLMResponse:
+    text: str
+    num_calls: int = 1  # always 1 for a single .chat() call; pipeline stages sum this across calls
+
+
+class LLMClient:
+    """Base interface every backbone client implements."""
+
+    def chat(
+        self,
+        messages: list[dict],
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        raise NotImplementedError
+
+
+@dataclass
+class VLLMClient(LLMClient):
+    """Talks to a locally-served vLLM instance via its OpenAI-compatible
+    `/v1/chat/completions` endpoint (`vllm serve <model> --port <port>`)."""
+
+    base_url: str
+    model: str
+    timeout_seconds: float = 120.0
+    extra_headers: dict = field(default_factory=dict)
+
+    def chat(
+        self,
+        messages: list[dict],
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+    ) -> LLMResponse:
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        resp = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json=payload,
+            headers=self.extra_headers,
+            timeout=self.timeout_seconds,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        return LLMResponse(text=text, num_calls=1)
+
+
+def call_json(client: LLMClient, messages: list[dict], retries: int = 1, max_tokens: int = 1536) -> tuple[dict | list | None, int]:
+    """Chat call that expects a JSON response, with one retry (reminding the
+    model to respond with JSON only) on a parse failure. Returns
+    (parsed_json_or_None, num_llm_calls_made) -- callers should have a
+    permissive fallback for the None case, since malformed JSON from a 7B
+    model is expected occasionally rather than exceptional."""
+    calls = 0
+    last_error = None
+    for attempt in range(retries + 1):
+        calls += 1
+        msgs = messages
+        if attempt > 0:
+            msgs = messages + [
+                {
+                    "role": "user",
+                    "content": f"Your previous response failed to parse as JSON ({last_error}). "
+                    "Respond with ONLY a single valid JSON object, no other text.",
+                }
+            ]
+        response = client.chat(msgs, temperature=0.0, max_tokens=max_tokens, json_mode=True)
+        try:
+            return parse_json_response(response.text), calls
+        except Exception as e:
+            last_error = e
+    return None, calls
+
+
+def parse_json_response(text: str) -> dict | list:
+    """Best-effort JSON extraction: strips markdown code fences that
+    instruct-tuned models commonly wrap JSON in, even when json_mode wasn't
+    requested or wasn't honored by the server."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        lines = lines[1:] if lines and lines[0].startswith("```") else lines
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return json.loads(stripped)

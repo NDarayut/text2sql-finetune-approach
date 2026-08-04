@@ -56,9 +56,11 @@ def run_benchmark(
     run_id = f"{run_name or 'run'}_{benchmark}_{uuid.uuid4().hex[:8]}"
     run_dir = RESULTS_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    _write_status(run_dir, status="running", n_done=0, n_total=len(questions))
 
     records: list[PredictionRecord] = []
-    for q in questions:
+    predictions_path = run_dir / "predictions.jsonl"
+    for i, q in enumerate(questions, start=1):
         start = time.monotonic()
         try:
             predicted_sql, n_calls, n_rounds, trace = predict_fn(q, executor)
@@ -74,31 +76,46 @@ def run_benchmark(
         ex_correct = score(benchmark, pred_result, gold_result) if pred_result is not None else False
         exec_error = error or (pred_result.error if pred_result and not pred_result.success else None)
 
-        records.append(
-            PredictionRecord(
-                qid=q.qid,
-                db_id=q.db_id,
-                question=q.question,
-                gold_sql=q.gold_sql,
-                predicted_sql=predicted_sql,
-                ex_correct=ex_correct,
-                execution_error=exec_error,
-                latency_seconds=latency,
-                num_llm_calls=n_calls,
-                num_exploration_rounds=n_rounds,
-                stage_trace=trace,
-            )
+        record = PredictionRecord(
+            qid=q.qid,
+            db_id=q.db_id,
+            question=q.question,
+            gold_sql=q.gold_sql,
+            predicted_sql=predicted_sql,
+            ex_correct=ex_correct,
+            execution_error=exec_error,
+            latency_seconds=latency,
+            num_llm_calls=n_calls,
+            num_exploration_rounds=n_rounds,
+            stage_trace=trace,
+        )
+        records.append(record)
+
+        # written after every question (not batched at the end) so a run in
+        # progress can be watched live -- both from the terminal and from
+        # dashboard/app.py, which polls this same run_dir
+        with open(predictions_path, "a") as f:
+            f.write(json.dumps(asdict(record)) + "\n")
+        _write_summary(run_dir, benchmark, split, records)
+        _write_status(run_dir, status="running", n_done=i, n_total=len(questions))
+
+        marker = "OK" if ex_correct else "MISS"
+        print(
+            f"[{i}/{len(questions)}] [{marker}] db={q.db_id!r} q={q.question[:60]!r} "
+            f"latency={latency:.1f}s calls={n_calls} trace={trace}",
+            flush=True,
         )
 
-    _write_results(run_dir, benchmark, split, records)
+    _write_status(run_dir, status="complete", n_done=len(records), n_total=len(questions))
     return run_id
 
 
-def _write_results(run_dir: Path, benchmark: str, split: str, records: list[PredictionRecord]) -> None:
-    with open(run_dir / "predictions.jsonl", "w") as f:
-        for r in records:
-            f.write(json.dumps(asdict(r)) + "\n")
+def _write_status(run_dir: Path, status: str, n_done: int, n_total: int) -> None:
+    with open(run_dir / "status.json", "w") as f:
+        json.dump({"status": status, "n_done": n_done, "n_total": n_total}, f, indent=2)
 
+
+def _write_summary(run_dir: Path, benchmark: str, split: str, records: list[PredictionRecord]) -> None:
     n = len(records)
     n_correct = sum(r.ex_correct for r in records)
     summary = {

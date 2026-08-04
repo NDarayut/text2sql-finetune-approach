@@ -32,13 +32,124 @@ Running record of what's been implemented, what's been run, and decisions made a
 
 ## Phase 3 — Orchestrator
 
-(not started)
-
-- Open question to resolve empirically here: does a 7B general-purpose orchestrator (Qwen2.5-7B-Instruct) preserve gold columns through the pruning/profiling stages at a rate comparable to APEX-SQL's paper (which only validates 7B+ *frontier-tier* backbones)? If SRR is materially worse, options to try before upsizing the model: simplify the H-V loop's prompt complexity, reduce the number of dual-pathway pruning batches, or add few-shot examples to the JSON-structured steps.
+- [x] `src/llm/client.py` — `VLLMClient`, a thin `requests`-based client against vLLM's OpenAI-compatible `/v1/chat/completions` endpoint (no `openai` SDK dependency added). `parse_json_response` strips markdown code fences before `json.loads`, since instruct models commonly wrap JSON output that way even under `json_mode`.
+- [x] `src/orchestrator/{types,prompts,schema_linking}.py` — the full H-V loop: Logical Planning → Dual-Pathway Pruning (separate keep/delete LLM calls, keep wins ties) → Semantic Linking (per-table hypotheses + profiling queries, with a Phase 2 embedding-search hint) → Parallel Data Profiling (real SQL via `SQLiteExecutor`) → Global Synthesis (final table→columns map). Every JSON-producing stage retries once on a parse failure, then falls back to a permissive default (keep the table/columns) rather than an empty result.
+- [x] Serving: `scripts/serve_orchestrator.sh` — vLLM on GPU 0, port 8001. Two infra findings worth keeping for Phase 4/5 (writer serving will hit the same issues):
+  - The full bf16 Qwen2.5-7B-Instruct (~15.2GB weights) does not fit a 16GB card with any KV cache headroom at all — switched to the official `Qwen/Qwen2.5-7B-Instruct-AWQ` 4-bit checkpoint (~5.3GB weights), leaving ~7.6GB for KV cache at `--gpu-memory-utilization 0.85`. This is why the plan's "QLoRA/quantized-local" framing applies to *serving*, not just training, on this hardware.
+  - vLLM's flashinfer sampler JIT-compiles a CUDA kernel on first use and needs a full CUDA toolkit (`nvcc`) that isn't installed (only torch's bundled CUDA runtime is) — set `VLLM_USE_FLASHINFER_SAMPLER=0` to fall back to the default sampler. `--enforce-eager` also needed (skips torch.compile/CUDA-graph autotuning, whose transient memory spike ate the freed-up headroom).
+- [x] Verify (`src/orchestrator/verify.py`): ran the full H-V loop over the same 30-question BIRD sample used in Phase 2 (seed 0), reusing the SRR/NSR diagnostic.
+  - **First run** (no key-column handling): **33.3% SRR / 69.4% NSR** — materially worse than Phase 2's plain embedding retrieval alone (73.3% SRR / 91.3% NSR). Inspecting the 20 misses: 17 of them were primary/foreign-key ID columns (`id`, `userid`, `player_api_id`, `bond_id`, `postid`, `atom_id`, `uuid`, `gasstationid`, ...) that the LLM stages systematically dropped — Semantic Linking and Global Synthesis both narrow toward "columns needed for SELECT" and don't reliably recognize that a join/filter key is needed even though it never appears in the output.
+  - **Fix applied** (per the plan's "simplify the H-V loop" fallback, not upsizing the model): `_schema_key_columns()` reads PK/FK-ness directly from schema introspection (deterministic, no LLM judgment involved) and both `semantic_linking()` and `global_synthesis()` now union those columns into their output unconditionally, regardless of what the model itself decided to keep.
+  - **Re-run, same sample**: **63.3% SRR / 87.2% NSR**, ~7.2s and 5 LLM calls/question. Remaining misses (10/30) are genuine semantic-selection gaps, not structural ones — odd/abbreviated column names (`a2`, `colour`, `forename`, `type`) and name-ish columns (`displayname`, `publisher_name`, `player_name`) the model didn't recognize as needed, the same category of miss Phase 2's embedding retriever also struggled with.
+  - **Conclusion**: the fixed-up H-V loop (63.3%/87.2%) still trails plain Phase 2 embedding retrieval (73.3%/91.3%) on this sample. At 7B/AWQ scale, the agentic loop's extra reasoning steps are each an additional chance to drop a column, and that cost isn't yet paid back by better recall than a single retrieval pass — consistent with APEX-SQL's own "rich get richer" ablation (weaker backbones gain less, sometimes negative, from exploration versus stronger ones). This is a real, load-bearing finding for the project's central question, not a bug to paper over: it suggests the orchestrator's main value at this model size may end up being *precision* (fewer irrelevant columns reaching the writer) or *robustness on retrieval's blind spots* rather than raw recall, or that Phase 5's fine-tuned retriever narrows the gap on the retrieval side instead. Revisit once Phase 4's writer is wired up and BIRD EX (not just column recall) is measurable end-to-end — a schema subset with lower SRR but also lower noise could still produce comparable or better final SQL.
+  - Sample sizes here (n=30) are small; before trusting these numbers for a go/no-go call, rerun on a larger sample (~100+) once Phase 4 makes an end-to-end EX number available to check against.
 
 ## Phase 4 — Writer + repair (base backbone)
 
-(not started)
+- [x] `src/writer/{types,guidance,prompts,loop}.py` — guidance retrieval (11 hand-curated, keyword-matched SQL tips, deterministic per APEX-SQL's own design rather than embedded/retrieved) + the EXPLORE (optional disambiguation queries) / SQL (generate) / execute / CONFIRM loop, up to 3 rounds. REFINE is folded into the SQL-generation prompt as feedback text rather than a separate LLM call, to keep latency down at 7B scale.
+- [x] `src/repair/hallucination.py` — validate (via `sql_analysis.extract_referenced_tables_columns` against the real schema) → search (queries the Phase 2 embedding index for the real column closest to a hallucinated name) → fix (feeds the suggestion back as REFINE feedback). Concrete implementation of the Enterprise paper's Researcher Agent pattern, our substitute for Trino's `EXPLAIN ... VALIDATE`.
+- [x] `src/pipeline.py` — wires retrieval + orchestrator + writer into one `predict_fn` matching `eval/runner.py`'s harness contract (`use_orchestrator=False` also supported, for the Phase 6 writer-only reference point).
+- [x] Serving: `scripts/serve_writer.sh` — `Qwen2.5-Coder-7B-Instruct-AWQ` via vLLM, GPU 1, port 8000. Same AWQ/eager/flashinfer-disabled workarounds as the orchestrator (Phase 3 notes) since it's the same 16GB-card constraint.
+- [x] `eval/runner.py` updated to write `predictions.jsonl`/`summary.json`/`status.json` incrementally after every question (previously batched at the end) and print a per-question progress line, so both the terminal and `dashboard/app.py` (new: `uv run streamlit run dashboard/app.py`) can show a run live instead of going silent for its full duration.
+- [x] **First baseline run**: full pipeline (retrieval → orchestrator → writer → repair), base (untrained) writer, 100 questions from BIRD-dev (first 100 by loader order — spans 2 databases: `california_schools`, `financial`). Run id `baseline_full_pipeline_bird_a6d67082`.
+  - **Execution Accuracy: 21% (21/100)**. Avg latency 15.4s/question, avg 9.8 LLM calls/question (5 orchestrator + up to ~3 rounds × ~1-2 writer calls).
+  - Of the 79 incorrect: 28 had a real execution error (bad SQL that didn't run), the rest executed but returned a wrong result. 63 of the 79 incorrect answers exhausted all 3 CONFIRM rounds without the writer's own self-check ever accepting them — i.e. the writer largely *knew* it hadn't gotten it right, it just couldn't fix it in the rounds available, rather than being confidently wrong.
+  - **Bug found by inspection, not yet fixed**: the writer sometimes wraps a column name with spaces/parentheses (e.g. `Percent (%) Eligible Free (K-12)`, common in BIRD's original column names) in single quotes instead of backticks. SQLite treats single-quoted text as a string literal, not an identifier, so e.g. `MAX('Percent (%) Eligible Free (K-12)')` silently computes the max of a constant string rather than the column — no execution error, just a wrong answer. This is a plausible contributor to the 21%→~doesn't-explain-everything gap and is a clean, mechanical thing to fix via a stronger guidance tip or a repair-loop check (detect an unquoted-as-string reference to a real column name and correct it), before assuming the gap is really about the writer's SQL *reasoning*.
+  - This is the number Phase 5's fine-tuned writer needs to beat, holding the rest of the pipeline (retrieval + orchestrator) fixed. Sample size (n=100, 2 databases) is small and not diverse — before trusting 21% as *the* baseline, rerun on a larger, more database-diverse BIRD sample once the quoting bug above is addressed, so the number reflects reasoning quality rather than a fixable formatting bug.
+- [x] **Quoting bug fixed**: `src/repair/hallucination.py::fix_misquoted_identifiers` deterministically rewrites a single-quoted string that exactly matches a real column name into a backtick-quoted identifier, applied every round before the hallucination check/execution (regex-based, not an AST rewrite, so the rest of the writer's SQL formatting is untouched). Also added an always-included guidance tip (`src/writer/guidance.py::ALWAYS_TIPS`) spelling out the backtick-vs-single-quote distinction, since it's a schema-formatting issue no question's keywords would hint at. Validated on the exact failing case from the baseline run (`MAX('Percent (%) Eligible Free (K-12)')` → correctly rewritten) and on a 20-question same-sample rerun: 4/20 → 6/20 correct, with the auto-fix observably firing mid-run (`round1:auto_fixed_quoting:['Charter']`).
+- [x] **Full BIRD-dev run — started, then killed at 59/1534.** Run id `full_bird_dev_bird_8a599d2e`. Killed deliberately: accuracy was tracking at 14/59 (23.7%), essentially flat against the 21% baseline, so the quoting fix alone clearly wasn't the main lever and burning ~6 more hours to confirm that was not worth it. Diagnosis of that partial run's predictions drove the bug hunt below.
+
+### Bug hunt after killing the full run (validated on a fixed 50-question sample)
+
+All numbers below are **apples-to-apples on the identical first 50 BIRD-dev questions**, so they're directly comparable (not different samples):
+
+| State | BIRD EX (n=50) |
+|---|---|
+| A — original baseline | 14.0% (7/50) |
+| B — + quoting fix (single-quoted identifiers) | 18.0% (9/50) |
+| C — + hallucination-hint in-scope prioritization | 18.0% (9/50) |
+| D — + tokenizer acronym-split & table-aware tie-break | 20.0% (10/50) |
+| E — + best-executed-SQL fallback | 20.0% (10/50) |
+
+Four real bugs found and fixed:
+
+1. **Bare unquoted multi-word identifiers** (`COUNT(School Name)`, `s.School Code`). Distinct failure mode from the single-quote bug fixed above: these aren't silently-wrong, they're outright SQLite syntax errors. `fix_misquoted_identifiers` now also matches bare (non-backticked) occurrences of multi-word/special-char column names, not just single-quoted ones.
+2. **Repair hints searched the wrong scope.** When the writer hallucinated `SAT_Math_Score`, `suggest_fix` searched the *entire* embedding index and suggested `AvgScrRead`/`enroll12`/`CDSCode` — while the correct column (`AvgScrMath`) was already in `final_schema`, i.e. already on offer to the writer. Caused 3 consecutive wasted retries. Added `_best_in_scope_match`, which token-overlap-matches against `final_schema` first and only falls back to the unrestricted embedding search. A hallucinated name is usually a paraphrase of an in-scope column, so in-scope should always be checked first.
+3. **Tokenizer missed acronym boundaries.** `_tokenize("CDSCode")` produced one token `{"cdscode"}`, so it never matched a hallucinated `cds` — missing an obvious fix. Added an acronym-boundary split rule (`CDS|Code`) alongside the existing camelCase rule. Also added same-table tie-breaking, since `schools.cds` ties on raw token overlap between `schools.CDSCode` and the genuinely different `satscores.cds`.
+4. **The loop discarded a better candidate it already had.** On retry exhaustion `run_writer` returned literally the *last* round's SQL, even when an earlier round had executed cleanly and only the final round regressed (e.g. re-hallucinating a column an earlier round had already been warned about — observed directly on qid 18). Now tracks the last SQL that actually executed and falls back to that. **This fired on 6/50 questions and cut hard execution errors 13 → 8, but produced zero EX gain** — the recovered queries executed but were still semantically wrong.
+
+**Conclusion of the bug hunt: the mechanical-bug category is now exhausted.** Of the 40 remaining failures, only 8 are execution errors; 32 execute cleanly and return the wrong answer. Further syntax/repair-path patching cannot move the number much.
+
+**The failures point somewhere specific.** Inspecting them, the writer isn't ignoring required filters, it's *substituting nonsense for them* — e.g. gold filters `Educational Option Type = 'Continuation School'` and the prediction fakes it with `CDSCode LIKE '%Continuation%'`; gold filters `County = 'Amador'` / `County Name = 'Los Angeles'` / `StatusType = 'Active'` and the predictions simply have no such filter. That's the signature of a column the writer *was never given*, not one it chose to ignore. 32/40 failures omit at least one gold column from the prediction entirely, and traces show aggressive pruning (`pruning:2/3 tables survived`, `synthesis:6 columns in final schema`). This is the Phase 3 schema-linking recall regression (63.3% SRR orchestrator vs 73.3% plain retrieval) resurfacing as the **dominant end-to-end EX failure mode** — exactly the "revisit once EX is measurable end-to-end" check flagged in Phase 3.
+
+### Schema linking is the binding constraint (the main result)
+
+Two measurements confirmed it, both on the same fixed 50 questions.
+
+**1. `final_schema` recall almost fully determines EX.** Measured the orchestrator's own SRR (all gold columns present) / NSR (avg per-question gold-column recall), then split EX by whether the required columns actually reached the writer:
+
+| Orchestrator's `final_schema` | share of questions | EX |
+|---|---|---|
+| contains **all** gold columns | 18/50 | **50.0%** (9/18) |
+| missing ≥1 gold column | 32/50 | **3.1%** (1/32) |
+
+A ~17x gap. Overall orchestrator SRR is 36.0% / NSR 72.9% — i.e. it drops a required column on **64% of questions**, and a dropped column is essentially unrecoverable downstream. This is the Phase 3 recall regression resurfacing as the dominant end-to-end failure mode, exactly as that section flagged it might.
+
+**2. Orchestrator A/B — equal EX, different questions, 2.3x the cost.**
+
+| Config | EX | Avg latency | Avg LLM calls |
+|---|---|---|---|
+| Full pipeline (with H-V loop) | 20.0% | 15.7s | 9.42 |
+| `use_orchestrator=False` (writer gets full schema) | 20.0% | 6.7s | 4.56 |
+
+Identical accuracy, but only 3 of the 10 correct answers overlap. Splitting by recall explains the wash: where the orchestrator **kept** all gold columns it beats full-schema **50% vs 28%** (its pruning genuinely helps the writer), and where it **dropped** one it loses **3% vs 16%**. So the H-V loop's precision is real and its recall is the bottleneck — the two effects currently cancel. **If recall were fixed while precision held, ~50% EX is the indicated ceiling vs today's 20%.** Note this also means the orchestrator is not currently earning its 2.3x latency, which matters for the Phase 6 comparison matrix.
+
+### Attacking recall: what worked and what didn't
+
+**Recall safety net (union retrieval's top-k into `final_schema`) — tried, measured, default-disabled.** It raised recall as designed (SRR 36% → 42% at k=15) but *lowered* EX at every width: 20% off, **16% at k=15, 12% at k=40**. Cause: the columns being unioned in came from an untrained retriever whose own top-15 SRR is 8%, so the additions were mostly noise and the writer's precision degraded faster than its recall improved. Kept wired and documented in `_apply_recall_safety_net` (default `recall_safety_top_k=0`) since it's worth re-testing once the retriever is better. **Lesson: recall is only worth buying when the columns bought are precise — "retrieve more" is not a fix.**
+
+**Retriever ablation — the payload was the problem, not the model.** Offline SRR/NSR on the same 50 questions (no LLM calls, so retrieval is isolated). BIRD ships `database_description/*.csv` per database — human-readable column names, prose descriptions, and `value_description` fields enumerating valid values — and **none of it was being indexed**: `ColumnInfo.description` was declared but never populated.
+
+| Config (top-25) | SRR | NSR |
+|---|---|---|
+| bge-small, no descriptions (previous production) | 14.0% | 59.8% |
+| bge-**base** + descriptions | 26.0% | 74.7% |
+| bge-**large** + descriptions | 28.0% | 74.1% |
+| e5-base + descriptions | 40.0% | 80.8% |
+| **bge-small (unchanged) + descriptions** | **46.0%** | **84.4%** |
+
+Upgrading the embedding model was tried first and helped far less — **bge-large scored worse than bge-small** — while adding the descriptions to the same 33M model more than tripled SRR at zero extra inference cost. Column names in BIRD are often opaque abbreviations (`EdOpsName`, `NumTstTakr`, `StatusType`) sharing no tokens with how a question phrases the concept; the description text is what closes that vocabulary gap. Also note the LitE-SQL `Instruct:` query template beat BGE's own native prefix *once descriptions were present* (46% vs 18% SRR at k=25), having lost without them — so the paper's template was right and an early "prefix mismatch" hypothesis was wrong.
+
+Implemented as `src/execution/bird_descriptions.py`, wired into `introspect_sqlite` (populating `description` + a new `value_description` field) and into the indexed document. Production index rebuilt: **SRR 14% → 44%, NSR 59.8% → 83.2%** at top-25.
+
+**But better retrieval alone did not move EX — still 20.0%** (`desc_enriched_bird_330a6f2d`). Consistent with the finding above: the *orchestrator's LLM stages* choose `final_schema`, and improving the hints they're given doesn't change what they choose to keep. The recall loss is happening inside the H-V loop's pruning/synthesis, not in retrieval.
+
+### Second use of the same data: writer value grounding
+
+The `value_description` fields also directly address the EXPLORE gap noted below — BIRD documents that `schools.Virtual` is coded `F = Exclusively Virtual`, which is exactly what the writer was guessing at when it emitted `Virtual = 'Yes'`. `prompts.format_schema` now inlines value docs for in-scope columns (value docs only, not full prose, to keep the prompt short), so the writer is told the encoding rather than having to explore for it.
+
+**This is what finally moved EX: 20.0% → 24.0%** (`desc_plus_valuedocs_bird_7c12b8a8`; 3 questions gained, 1 lost). Worth noting the asymmetry — the *same underlying data* produced a 3x retrieval-recall gain that converted to **zero** EX, and a much smaller prompt change that converted to +4pp. Grounding the writer in what values mean was worth more than giving the orchestrator better candidates to prune, because the pruning stage is where recall is actually being lost.
+
+### Phase 4 state after the bug hunt
+
+Full trajectory on the fixed 50-question sample: **14% → 24%** (7 → 12 correct).
+
+| Change | EX (n=50) |
+|---|---|
+| original baseline | 14.0% |
+| + quoting fix (single-quoted identifiers) | 18.0% |
+| + bare-unquoted-identifier fix, repair-hint scoping, tokenizer, tie-break | 20.0% |
+| + best-executed-SQL fallback | 20.0% |
+| + description-enriched retrieval index | 20.0% |
+| + writer value grounding | **24.0%** |
+
+Rejected on measurement (kept in tree, documented, default-off): the recall safety net (16% @k=15, 12% @k=40) and embedding-model upgrades (bge-base/large both worse than description-enriched bge-small).
+
+**Open and now well-characterized: `final_schema` recall inside the H-V loop.** With 50% EX available on questions where recall is complete and 3% where it isn't, and retrieval recall now demonstrably *not* the limiter, the loss is in the loop's own pruning/synthesis stages deciding to drop columns. That, rather than any further writer-side work, is the highest-leverage target — and it's a per-stage recall measurement, not a guess, that should drive the next change. Phase 5's HN-SupCon retriever training remains motivated but is now known to be insufficient on its own for this failure mode.
+
+Caveat carried forward: n=50 over a single database (`california_schools`) is a small, non-diverse sample; treat 24% as directional. The full 1,534-question run should be re-run only once the recall issue above is addressed, since the last attempt was killed for showing no movement.
+
+- [ ] **Separate, unaddressed finding — EXPLORE is being skipped.** Nearly every trace shows `explore:skipped`, so the writer guesses categorical encodings instead of checking them (e.g. `Virtual = 'Yes'` when the real encoding is likely `'T'`/`'F'`). This is a reasoning/grounding gap rather than a mechanical bug, deliberately not patched during the bug hunt above. Likely a real source of wrong-but-executes-cleanly answers, and a candidate lever once the schema-linking issue above is resolved.
 
 ## Phase 5 — LitE-SQL fine-tuning
 
