@@ -49,14 +49,18 @@ def explore_prompt(
 Relevant schema:
 {format_schema(final_schema, value_docs)}
 
-Before writing the final SQL query, decide if you need to inspect any real
-data first to disambiguate something (e.g. the exact spelling/casing of a
-filter value, whether a column is nullable, what a categorical column's
-distinct values look like). If so, propose up to 2 simple exploratory SQL
-queries (e.g. SELECT DISTINCT col FROM table LIMIT 10). If you're already
-confident, propose zero queries.
+Before writing the final SQL query, inspect the real data so you do not have
+to guess at any filter value. Propose exactly 2 simple exploratory SQL
+queries against the columns this question will filter on -- for example
+SELECT DISTINCT <col> FROM <table> LIMIT 10 for any categorical column you
+plan to compare against a literal, so you use its actual encoding rather
+than an assumed one.
 
-Respond as JSON: {{"queries": ["SELECT ...", ...]}}"""
+Do not skip this. Even when the intended query seems obvious, the stored
+values are frequently abbreviations or codes rather than the words used in
+the question.
+
+Respond as JSON: {{"queries": ["SELECT ...", "SELECT ..."]}}"""
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 

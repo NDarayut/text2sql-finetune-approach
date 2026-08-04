@@ -198,6 +198,32 @@ Pruning is genuinely innocent — it survives even 14-table schemas (`formula_1`
 
 That made the earlier `narrow_synthesis_columns=False` result (22% vs 24%, dismissed as noise) worth rerunning, since it had been measured on the one database where synthesis wasn't the main problem. Rerun on the stratified sample: **9/44 both ways** (one question gained, one lost). Even where synthesis destroys 41pp of recall, not narrowing converts to zero EX.
 
+### Why the score is low: the loop is effectively single-shot
+
+Trace analysis over the stratified 44 (this is the sharpest diagnostic of Phase 4):
+
+| | |
+|---|---|
+| exhausted all 3 rounds | 27/44 (61%) |
+| **correct among those 27** | **0** |
+| correct among the 17 that confirmed | 9 |
+| confirmed on round 1 | 8 of the 9 correct answers |
+
+**Every retry, repair and refine path has a 0% conversion rate.** If the writer doesn't get it right on the first attempt it never recovers, and all the agentic machinery is decoration on top of first-shot generation quality.
+
+This resolves the paradox above — why six independent ways of raising schema recall all converted to nothing. Extra columns cannot help when the failure mode is first-shot generation and the recovery loop is inert. It also means **the writer, not schema linking, is the binding constraint**, which corrects the framing earlier in this section: the 50%-vs-3% recall split is confounded by question difficulty (linking succeeds on easy questions), and the cleaner evidence is that handing the writer a complete schema (`use_orchestrator=False`, perfect recall by construction) still yields 20%. A complete schema is necessary but not sufficient.
+
+### APEX-SQL fidelity audit
+
+Faithful: all five H-V stages; dual-pathway pruning is genuinely dual (separate keep/delete passes, keep wins ties); the orchestrator reasons over the full schema rather than a pre-filtered top-k.
+
+Deviations, and their cost:
+1. **EXPLORE was optional — and therefore dead.** The prompt offered "if you're already confident, propose zero queries", and the 7B writer took that opt-out on **44/44 questions**. Verified it wasn't a JSON-parsing failure: the model genuinely returns `{"queries": []}`. APEX-SQL assumes a backbone that calibrates its own uncertainty; a 7B simply always claims confidence. Fixed by making exploration mandatory and naming the reason (stored values are often codes, not the question's words). It now fires 44/44 and asks the right things (`SELECT DISTINCT Virtual FROM schools`, which returns F/V/N/P and would have prevented the `Virtual = 'Yes'` guess). **Measured on the same 44: 20.5% → 22.7%, one question gained, none lost — within noise.** Kept because it restores a paper stage at no cost and no regressions, not because it is a win.
+2. **REFINE is folded into the SQL prompt** rather than a separate call — deliberate, halves per-round latency at 7B.
+3. **Guidance library is 11 tips, not APEX-SQL's ~49.**
+4. **"Verification" is weaker than the name.** Profiling executes hypothesis queries and passes results to synthesis as text, but nothing ever *rejects* a hypothesis — it is evidence-gathering feeding a final LLM judgement, not hypothesis elimination.
+5. **7B AWQ backbone** vs the paper's frontier-scale validation.
+
 **This is the strongest available argument for Phase 5.** The remaining levers are (a) making the models better at this specific decision (LitE-SQL fine-tuning — note the retriever training alone won't do it, since retrieval recall is already not the limiter; the *writer* and the linking decision are what need it), and (b) better semantic-linking prompting, which is cheap to try but unlikely to yield 2x. The pipeline scaffolding is now measured, debugged, and at its ceiling for untrained 7B backbones.
 
 **Open and now well-characterized: `final_schema` recall inside the H-V loop.** With 50% EX available on questions where recall is complete and 3% where it isn't, and retrieval recall now demonstrably *not* the limiter, the loss is in the loop's own pruning/synthesis stages deciding to drop columns. That, rather than any further writer-side work, is the highest-leverage target — and it's a per-stage recall measurement, not a guess, that should drive the next change. Phase 5's HN-SupCon retriever training remains motivated but is now known to be insufficient on its own for this failure mode.
