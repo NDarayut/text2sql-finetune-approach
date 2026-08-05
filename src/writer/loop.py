@@ -82,11 +82,18 @@ def explore(
     return summary, calls
 
 
-def _result_signature(result) -> tuple:
+def _result_signature(result) -> frozenset:
     """Order-independent multiset of result rows -- the same equality BIRD's
     scorer uses (eval/harness/scoring.exact_match_ex), so two candidates 'agree'
-    here exactly when they would score identically."""
-    return tuple(sorted(Counter(tuple(row) for row in result.rows).items()))
+    here exactly when they would score identically.
+
+    A frozenset of (row, count) pairs rather than a sorted tuple: sorting the
+    rows raises TypeError the moment a result column mixes NULL with text
+    (`'<' not supported between instances of 'str' and 'NoneType'`), which any
+    LEFT JOIN or sparse column can produce. Set equality is the multiset
+    equality we actually want, and it never compares two rows to each other.
+    """
+    return frozenset(Counter(tuple(row) for row in result.rows).items())
 
 
 def self_consistent_sql(
