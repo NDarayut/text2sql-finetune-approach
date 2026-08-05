@@ -28,7 +28,11 @@ from collections import Counter
 from src.execution.base import SQLExecutor
 from src.execution.schema_introspection import DatabaseSchema
 from src.llm.client import LLMClient, call_json
-from src.repair.hallucination import build_repair_hint, fix_misquoted_identifiers
+from src.repair.hallucination import (
+    autofix_hallucinations,
+    build_repair_hint,
+    fix_misquoted_identifiers,
+)
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
 from src.writer import prompts
 from src.writer.guidance import retrieve_guidance
@@ -216,6 +220,18 @@ def run_writer(
         sql, fixed_columns = fix_misquoted_identifiers(sql, schema)
         if fixed_columns:
             stage_trace.append(f"round{round_num}:auto_fixed_quoting:{fixed_columns}")
+
+        # Repair unambiguous identifier hallucinations in place rather than
+        # describing them to the model. APEX-SQL's REFINE hands the writer the
+        # error and asks for a corrected query; measured here that converts at
+        # 0% (15 questions entered a retry post-SFT, none came out correct),
+        # while the model re-emits its own rejected query 14 times out of 88.
+        # Fixing in place also means a repairable query executes this round
+        # instead of spending a retry to arrive back at the same place.
+        sql, auto_fixes = autofix_hallucinations(sql, schema, final_schema)
+        if auto_fixes:
+            stage_trace.append(f"round{round_num}:autofixed_identifiers:{auto_fixes}")
+
         last_sql = sql
         if sql not in candidates:
             candidates.append(sql)

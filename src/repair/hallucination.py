@@ -141,6 +141,124 @@ def _best_in_scope_match(
     return best_ref
 
 
+def _singular(token: str) -> str:
+    """Crude depluralisation for identifier matching only. `student_club`'s real
+    table is `member` and the writer emits `members`; plural forms dominate
+    BIRD-train's 69 databases, so a model fine-tuned on them reaches for the
+    plural even when the schema in front of it says otherwise. Guards against
+    mangling words that merely end in s ("address", "status")."""
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+def _key(name: str) -> frozenset[str]:
+    """Order-insensitive, plural-insensitive token key for identifier matching."""
+    return frozenset(_singular(t) for t in _tokenize(name))
+
+
+def resolve_table(bad_table: str, schema: DatabaseSchema) -> str | None:
+    """Real table whose token key matches a hallucinated table name, or None if
+    no match or an ambiguous one. `_best_in_scope_match` only ever resolved
+    columns, so a hallucinated *table* was left entirely to the model to fix --
+    and the model demonstrably doesn't."""
+    if not bad_table:
+        return None
+    target = _key(bad_table)
+    if not target:
+        return None
+    matches = {t.name for t in schema.tables if _key(t.name) == target}
+    return matches.pop() if len(matches) == 1 else None
+
+
+def resolve_column(bad_column: str, table: str | None, schema: DatabaseSchema) -> str | None:
+    """Real column matching a hallucinated name by token key. Restricted to the
+    named table when one is known, else the whole schema, and only returned when
+    unambiguous -- a wrong rewrite is worse than no rewrite, since it converts a
+    loud failure into a silently incorrect answer."""
+    target = _key(bad_column)
+    if not target:
+        return None
+    candidates = schema.tables
+    if table:
+        candidates = [t for t in schema.tables if t.name.lower() == table.lower()] or schema.tables
+    matches = {c.name for t in candidates for c in t.columns if _key(c.name) == target}
+    return matches.pop() if len(matches) == 1 else None
+
+
+def fix_backticked_literals(sql: str, schema: DatabaseSchema) -> tuple[str, list[str]]:
+    """Rewrites `X` -> 'X' where X is backtick-quoted, compared with =/LIKE/IN,
+    and matches no real column.
+
+    The mirror image of fix_misquoted_identifiers' case 1: that one handles a
+    column name wrongly wrapped in single quotes (making it a string literal);
+    this handles a string literal wrongly wrapped in backticks (making it an
+    identifier). Observed post-SFT as ``WHERE T2.Diagnosis = `RA` ``, which
+    fails with "no such column: RA". Safe because a backticked token that
+    matches no column reachable from this query cannot be a valid identifier
+    reference -- there is no other correct reading.
+
+    The in-scope restriction is load-bearing, not defensive: `RA` *is* a real
+    column of `Laboratory` in thrombosis_prediction, while the query joins only
+    Patient and Examination. Checking the whole database protects an identifier
+    that cannot resolve here and leaves the query broken, so the candidate set
+    is the columns of the tables this query actually references."""
+    referenced_tables = {t.lower() for t, _ in extract_referenced_tables_columns(sql) if t}
+    in_scope = [
+        t for t in schema.tables
+        if not referenced_tables or t.name.lower() in referenced_tables
+    ] or schema.tables
+    real_columns = {c.name.lower() for t in in_scope for c in t.columns}
+    fixes: list[str] = []
+
+    def replace(match: re.Match) -> str:
+        value = match.group(2)
+        if value.lower() in real_columns:
+            return match.group(0)
+        fixes.append(value)
+        return f"{match.group(1)}'{value}'"
+
+    fixed = re.sub(r"(=|<>|!=|\bLIKE\b|\bIN\b)\s*`([^`]+)`", replace, sql, flags=re.IGNORECASE)
+    return fixed, fixes
+
+
+def autofix_hallucinations(
+    sql: str, schema: DatabaseSchema, final_schema: dict[str, list[str]] | None = None
+) -> tuple[str, list[str]]:
+    """Rewrites hallucinated table/column references to their unambiguous real
+    counterparts, instead of describing them to the model and hoping.
+
+    Rationale for departing from APEX-SQL here: its REFINE step hands the writer
+    a description of the error and asks for a corrected query. Measured on this
+    stack that path converts at 0% -- 15 questions entered a retry post-SFT and
+    none came out correct, and `repeated_prior_sql` fired 14 times, i.e. the
+    model re-emits the same wrong query even when shown it and told not to. Every
+    intervention that has worked in this project replaced a model judgement with
+    a deterministic mechanism; this is that same move applied to identifier
+    repair.
+
+    Only unambiguous matches are applied (see resolve_table/resolve_column). A
+    hallucination with no confident match is left alone for build_repair_hint,
+    so the model still gets its chance on the genuinely uncertain cases.
+    """
+    fixed, fixes = fix_backticked_literals(sql, schema)
+    fixes = [f"literal:{f}" for f in fixes]
+
+    for table, column in find_hallucinations(fixed, schema):
+        real_table = resolve_table(table, schema) if table else None
+        if real_table and real_table.lower() != table.lower():
+            fixed = re.sub(rf"(?<![`\w.]){re.escape(table)}(?![`\w])", real_table, fixed)
+            fixes.append(f"{table}->{real_table}")
+            table = real_table
+
+        real_column = resolve_column(column, table, schema)
+        if real_column and real_column.lower() != column.lower():
+            fixed = re.sub(rf"(?<![`\w.]){re.escape(column)}(?![`\w])", real_column, fixed)
+            fixes.append(f"{column}->{real_column}")
+
+    return fixed, fixes
+
+
 def suggest_fix(embedding_index: SchemaEmbeddingIndex, db_id: str, bad_column: str, top_k: int = 3) -> list[str]:
     """Queries the schema embedding index for the real columns most similar
     to a hallucinated name -- the "search for the right replacement" step.

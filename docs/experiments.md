@@ -323,6 +323,8 @@ Round-1 dominance holds at scale: first-scoring-candidate position `{1: 25, 2: 1
 
 ## Phase 4 → Phase 5 handoff
 
+> **Superseded — kept for the reasoning, not the numbers.** The 22.7% below was measured on a different sample draw *and* on a refine loop that could not refine (see the framework-defects section above). The current figures are **29.5% pre-training / 38.6% post-SFT on the stratified 88**; see Phase 5.
+
 **Current state: 22.7% BIRD EX** (stratified 44 across all 11 dev databases; 20.5% before EXPLORE was made mandatory). Config: description-enriched retrieval, H-V orchestrator with narrowing synthesis, 3-round refine writer with mandatory EXPLORE, deterministic identifier repair.
 
 **What is settled, and should not be re-litigated without new evidence:**
@@ -341,7 +343,111 @@ Round-1 dominance holds at scale: first-scoring-candidate position `{1: 25, 2: 1
 
 ## Phase 5 — LitE-SQL fine-tuning
 
-(not started)
+**Headline: 29.5% → 38.6% BIRD EX (n=88), +9.1pp / +31% relative, from one epoch of QLoRA SFT on BIRD-train.** Suggestive but *not* statistically established (McNemar p = 0.096) — see the caveats below, which matter as much as the number.
+
+### Data acquisition
+
+BIRD-train was never downloaded (Phases 0-4 needed only dev), so `scripts/download_bird_train.sh` was added: 9,428 questions, 69 databases, 39GB extracted.
+
+The origin throttles **per connection**, not in aggregate — a single stream sustained ~240 KiB/s (>9h for the 8.9GB file) while eight parallel byte-range requests sustained ~4 MiB/s (~35 min). The server advertises `Accept-Ranges: bytes` and answers 206, so the script downloads in parallel ranges with per-chunk resume and a size check before unzipping.
+
+### Corpus (`training/sft/build_dataset.py`)
+
+**9,391 examples (37 skipped as unresolvable against their schema), 77% multi-table** — already dominated by the Phase 4 failure bucket without needing `--multi-table-ratio`.
+
+The controlling design constraint: **a training example must look exactly like what the pipeline sends at inference.** Prompts are rendered through the same `prompts.sql_generation_prompt` — schema block, guidance tips, exploration summary, value docs, JSON contract. Training a hand-rolled "question + schema → SQL" format would optimize a prompt shape the pipeline never sends.
+
+Three judgement calls, each defensible the other way:
+
+1. **Schema is gold-complete plus weighted distractors**, not the orchestrator's real output. Running the H-V loop over the train split would match the inference distribution but bakes the *current* orchestrator's recall failures into the targets — teaching the writer to produce gold SQL from a schema lacking the columns that SQL needs, which is unlearnable noise.
+2. **Exploration blocks are real query results, generated deterministically.** EXPLORE is mandatory at inference so every inference prompt carries one; omitting it at training would be a format mismatch. Probes run `SELECT DISTINCT` on the columns gold compares against literals.
+3. **Target is the `{"sql": ...}` envelope**, since that is what `_extract_sql` parses.
+
+Two bugs found by checking rather than assuming, both of which would have silently degraded the corpus:
+
+- **The literal-detection regex missed backticked columns.** BIRD column names routinely contain spaces (`` `District Name` = '...' ``), so the first pattern found filter columns in only 4/20 examples — meaning 80% of training prompts would carry no exploration block while 100% of inference prompts do. Fixed to 20/20.
+- **`DISTINCT` over a full column is a full table scan.** Free on BIRD-dev (largest db ~300MB), ruinous on BIRD-train where several databases exceed 4GB — a single probe ran for minutes and stalled the build below 500 examples. Probes now scan a bounded 50k-row prefix; the displayed query is the one actually executed, so the block never shows the model a probe that wasn't run.
+
+### Training (`training/sft/train.py`)
+
+QLoRA (4-bit NF4, r=32, α=64, dropout 0.05) on `Qwen2.5-Coder-7B-Instruct` — the **base** checkpoint, since AWQ weights are inference-only and cannot be trained against. LoRA targets attention *and* MLP projections: which join reaches which table is as much feed-forward knowledge as attention routing, so q/v-only would underfit the target.
+
+Sized from measurement, not habit:
+
+- **max_seq_len 1536**, from the corpus token distribution (p50 709, p99 1193, max 1404). The reflexive 4096 would have allocated 3x wider than anything in the data.
+- **batch 4**, from a benchmark: batch 1 = 0.97 samples/s, batch 4 = 1.05, batch 8 = CUDA OOM. The card is compute-bound (model sits at 6.2GB of 16GB), so this is the top of a very flat curve.
+- **1 epoch, not 2.** Training and evaluation cannot share the GPUs, so 2 epochs means 5 hours before any EX number exists. A measured result at 2.5h that informs the second-epoch decision beats an unmeasured one at 5h.
+
+| Checkpoint | eval_loss | Token accuracy |
+|---|---|---|
+| step 100 | 0.2328 | 96.5% |
+| step 200 | 0.2229 | 96.6% |
+| step 288 (final) | **0.2187** | 96.7% |
+
+Final train_loss 0.2168 against eval 0.2187 — no overfitting gap. **The curve flattened well before the end of epoch 1** (−4%, then −2%), which is the first argument against a second epoch.
+
+*Bookkeeping note*: transformers reports `train_batch_size` 8 (per_device 4 × `_n_gpu` 2) while DataParallel is skipped for the quantized model, so all 8 samples land on GPU 0 — effective batch 32, 288 steps. Pin `CUDA_VISIBLE_DEVICES=0` in future runs so configured == actual.
+
+### Serving
+
+The adapter is served as a **LoRA over the existing AWQ base** (`scripts/serve_writer_sft.sh`), exposed as model name `writer` so `src/llm/client.py` needs no change; the base stays available as `writer-base` for A/B. Merging was rejected: the merged model is bf16 ~15GB and does not fit a 16GB card with any KV cache, which is why this project serves AWQ at all — merging would force a re-quantization pass (no autoawq installed) or tensor-parallel across both cards, leaving no GPU for the orchestrator.
+
+*Caveat*: the adapter was trained against an NF4-quantized base and is served against an AWQ one. Both approximate the same bf16 weights and this is standard practice, but it is not numerically identical to merging. If a future result comes back suspiciously flat, rule this out via bf16 merge + `tensor-parallel-size 2` before concluding the training didn't take.
+
+The adapter demonstrably changed behaviour — on a two-table join question the base emits markdown-fenced JSON with `L`/`M` aliases, the tuned model emits bare JSON in BIRD gold style (`T1`/`T2`, `INNER JOIN`).
+
+### Result and its three caveats
+
+| | Baseline | After SFT |
+|---|---|---|
+| **EX** | 29.5% (26/88) | **38.6% (34/88)** |
+| Oracle EX | 29.5% | 38.6% |
+| Lost to selection | 0 | 0 |
+| Avg LLM calls | 7.56 | 7.28 |
+| Avg latency | 11.2s | 19.2s |
+| Exhausted all rounds | 19/88 | 10/88 |
+
+**1. Not statistically significant at n=88.** Paired: 13 gains, 5 regressions, 18 discordant, **McNemar exact p = 0.096**. The direction is clear and the effect large, but this sample cannot rule out chance at the conventional bar. Confirming at n=176 is the highest-priority next step, because every downstream decision rests on this comparison.
+
+**2. Five questions regressed.** The gain is 13 forward and 5 back, not a uniform lift.
+
+**3. The taxonomy does not confirm the targeting thesis.** The corpus was weighted to fix missing JOINs (77% multi-table) and that bucket barely moved:
+
+| Category | Base | SFT | Δ |
+|---|---|---|---|
+| Does not execute | 15 | 10 | −5 |
+| Missing a JOIN | 23 | 21 | **−2** |
+| **Omits a table** | 1 | 7 | **+6** |
+| Wrong/missing column | 10 | 7 | −3 |
+| Wrong logic, right structure | 13 | 9 | −4 |
+| **Total failures** | 62 | 54 | −8 |
+
+The wins came from executability and logic, consistent with the model learning BIRD's gold *style* and output format rather than relational reasoning as such. **The intervention worked; the stated mechanism did not.**
+
+### The most important finding: SFT taught schema priors it now over-applies
+
+Inspecting the 10 questions that never produce executable SQL: 3 invent a table that **does not exist anywhere in the target database** — `movies` in card_games, `Diagnosis` (a column, not a table) in thrombosis_prediction, `members` in student_club where the real table is `member`. These are table names that recur across BIRD-train's 69 databases. The model is generating remembered relational structure instead of reading the schema in front of it, which also explains `omits a table` going 1 → 7.
+
+**This argues against both a second epoch and RFT**: more training on gold SQL plausibly strengthens exactly the priors causing these failures. It is the strongest evidence produced today and it points away from more training, not toward it.
+
+### Deterministic identifier repair (departs from APEX-SQL deliberately)
+
+APEX-SQL's REFINE hands the writer a description of its error and asks for a corrected query. **Measured here that path converts at 0%** — 15 questions entered a retry post-SFT, none came out correct, and `repeated_prior_sql` fired 14 times (the model re-emits its own rejected query even when shown it and told not to). Every intervention that has worked in this project replaced a model judgement with a mechanism, so identifier repair now rewrites in place rather than describing:
+
+- **`resolve_table`** — plural-insensitive token matching, `members` → `member`. `_best_in_scope_match` only ever resolved *columns*, leaving hallucinated tables entirely to the model.
+- **`fix_backticked_literals`** — the mirror of an existing fix: that one handles a column name wrongly wrapped in single quotes; this handles a string literal wrongly wrapped in backticks (`` = `RA` `` → `= 'RA'`).
+
+Only unambiguous matches are applied — a wrong rewrite is worse than none, since it converts a loud failure into a silently incorrect answer. Unresolvable hallucinations still fall through to `build_repair_hint`.
+
+**A bug worth recording**: the first version of the literal fix checked the backticked token against columns in the *whole database*. `RA` **is** a real column — on `Laboratory`, which the query never references — so the check protected an identifier that could not resolve and left the query broken. The candidate set must be the columns of the tables the query actually references. The naive version looks correct and silently does nothing.
+
+Measured offline over stored candidates: **+2 questions correct, 0 previously-correct broken**, valid SQL passes through untouched. This addresses 2 of the 10 unexecutable questions; the other 8 are inventions no token match can rescue, and are better left failing loudly.
+
+### Open, and deliberately not yet decided
+
+1. **Confirm at n=176.** Everything rests on p = 0.096.
+2. **Re-run the orchestrator A/B against the trained writer** — flagged in the Phase 4 handoff as a Phase 6 matrix cell whose answer may change with a trained writer. It currently costs 2.3x latency for no net EX.
+3. **Epoch 2 and RFT: currently argued against**, by the flattened loss curve and by the schema-prior finding. Not to be started without evidence from (1) and (2).
 
 ## Phase 6 — Comparative evaluation
 
@@ -352,9 +458,11 @@ Planned comparison matrix once runnable:
 | Writer | Orchestrator | BIRD-dev EX | Spider 1.0-dev EX | Spider 2.0-Snow EX | Avg latency |
 |---|---|---|---|---|---|
 | base | none (Tier 0 only) | | | | |
-| base | full H-V loop | | | | |
+| base | full H-V loop | 29.5% (n=88) | | | 11.2s |
 | LitE-SQL-tuned | none (Tier 0 only) | | | | |
-| LitE-SQL-tuned | full H-V loop | | | | |
+| LitE-SQL-tuned | full H-V loop | 38.6% (n=88) | | | 19.2s |
+
+The two blank orchestrator-off cells are next: the Phase 4 handoff flagged that the orchestrator's 2.3x latency for no net EX "may change against a trained writer", and that is now testable.
 
 ## Phase 7 — Dashboard
 
