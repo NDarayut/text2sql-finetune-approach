@@ -305,6 +305,22 @@ Enabled by `candidate_sqls` persistence; no GPU or new runs needed.
 
 **60% of failures are relational-structure failures.** The model answers from whatever single table sits closest to the question rather than traversing to the one holding the column asked for: `MIN(EdOpsCode)` from `schools` alone where gold joins `frpm` for `` `Low Grade` `` (it aggregated the *filter* column because the answer column was one join away); `sets` alone where gold joins `set_translations`; `league_id` returned where gold joins `League` for the name. That last shape recurs — **returning the foreign key instead of joining for the human-readable value.**
 
+### Pre-training baseline: 29.5% BIRD EX (n=88)
+
+`uv run python scripts/run_stratified.py --per-db 8 --run-name rebaseline88` — 8 questions × 11 dev databases, seed 0, on the settled config (description-enriched retrieval, H-V orchestrator, 3-round mechanical refine, CONFIRM off, deterministic identifier repair, mandatory EXPLORE).
+
+| | |
+|---|---|
+| **EX** | **29.5% (26/88)** |
+| Oracle EX | 29.5% |
+| Lost to selection | **0** |
+| Avg LLM calls | 7.56 |
+| Avg latency | 11.2s |
+
+**This is the number Phase 5 must beat.** It supersedes both the 22.7% stratified-44 figure (different draw, pre-fix loop) and the 31.8% figure from the smaller sample. `n_lost_to_selection` = 0 replicates a fourth time, now at double the sample size.
+
+Round-1 dominance holds at scale: first-scoring-candidate position `{1: 25, 2: 1}`, and of the 19 questions that exhausted all rounds, **0** were correct. The refine loop contributes one question in 88 — worth its 3% compute overhead only because the mechanical error-recovery path occasionally rescues a hard failure, not because iteration improves answers.
+
 ## Phase 4 → Phase 5 handoff
 
 **Current state: 22.7% BIRD EX** (stratified 44 across all 11 dev databases; 20.5% before EXPLORE was made mandatory). Config: description-enriched retrieval, H-V orchestrator with narrowing synthesis, 3-round refine writer with mandatory EXPLORE, deterministic identifier repair.
