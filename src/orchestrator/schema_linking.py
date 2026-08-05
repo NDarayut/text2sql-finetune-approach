@@ -64,6 +64,56 @@ def _schema_key_columns(schema: DatabaseSchema) -> dict[str, set[str]]:
     return keys
 
 
+def retrieval_only_schema(
+    schema: DatabaseSchema,
+    question: str,
+    evidence: str | None,
+    embedding_index: SchemaEmbeddingIndex,
+    top_k: int = 25,
+) -> dict[str, list[str]]:
+    """Schema linking by embedding retrieval alone -- zero LLM calls.
+
+    The H-V loop costs ~69% of the pipeline's LLM calls and has never beaten
+    simply handing the writer a schema (measured EX-neutral against the
+    full-schema path on the base writer). Meanwhile the Phase 2 index reaches
+    91.3% non-strict recall on its own, and description-enriched indexing later
+    tripled strict recall -- all without a model call. This is the middle path
+    the codebase lacked: narrower than the entire schema, far cheaper than the
+    five-stage loop.
+
+    Join keys are injected deterministically for every retrieved table, exactly
+    as the H-V loop does (_schema_key_columns). Without this the writer cannot
+    write a join at all: retrieval ranks columns by semantic similarity to the
+    question, and a foreign key like `CDSCode` resembles no part of the question
+    text, so it is never retrieved -- it is needed to *get* to the answer, not
+    to express it. This was the dominant miss pattern in Phase 3 and the fix is
+    the same one here.
+    """
+    candidates = embedding_index.retrieve(question, db_id=schema.db_id, evidence=evidence, top_k=top_k)
+    by_table_lower = {t.name.lower(): t.name for t in schema.tables}
+
+    final: dict[str, list[str]] = {}
+    for candidate in candidates:
+        table = by_table_lower.get(str(candidate["table"]).lower())
+        if table is None:
+            continue
+        final.setdefault(table, [])
+        if candidate["column"] not in final[table]:
+            final[table].append(candidate["column"])
+
+    key_columns = _schema_key_columns(schema)
+    columns_by_table = {t.name: [c.name for c in t.columns] for t in schema.tables}
+    for table in list(final):
+        for key in sorted(key_columns.get(table, set())):
+            if key not in final[table]:
+                final[table].append(key)
+        # preserve the schema's own column order so the writer sees a table
+        # rendered the way the database defines it, not in retrieval-rank order
+        order = {name: i for i, name in enumerate(columns_by_table.get(table, []))}
+        final[table].sort(key=lambda c: order.get(c, len(order)))
+    return final
+
+
 def logical_planning(client: LLMClient, question: str, evidence: str | None) -> tuple[PlanResult, int]:
     messages = prompts.logical_planning_prompt(question, evidence)
     parsed, calls = call_json(client, messages)

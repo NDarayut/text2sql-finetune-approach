@@ -10,7 +10,7 @@ from eval.harness.types import Question
 from src.execution.base import SQLExecutor
 from src.execution.schema_introspection import DatabaseSchema, introspect
 from src.llm.client import LLMClient
-from src.orchestrator.schema_linking import run_schema_linking
+from src.orchestrator.schema_linking import retrieval_only_schema, run_schema_linking
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
 from src.writer.loop import run_writer
 
@@ -20,6 +20,8 @@ def make_predict_fn(
     writer_client: LLMClient,
     embedding_index: SchemaEmbeddingIndex | None = None,
     use_orchestrator: bool = True,
+    schema_mode: str = "orchestrator",
+    retrieval_top_k: int = 25,
     recall_safety_top_k: int = 0,
     narrow_synthesis_columns: bool = True,
     max_rounds: int = 3,
@@ -29,10 +31,27 @@ def make_predict_fn(
 ):
     """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
-    use_orchestrator=False skips the H-V loop and hands the writer the full
-    schema directly -- the "writer only" reference point the plan's Phase 6
-    comparison matrix calls for, to measure what the orchestrator adds.
+    schema_mode selects how the writer's schema is chosen:
+
+    - "orchestrator" -- APEX-SQL's five-stage H-V loop. Costs ~69% of the
+      pipeline's LLM calls.
+    - "full"         -- hand over the entire schema, zero linking calls. The
+      "writer only" reference point in the Phase 6 matrix. Punishing on wide
+      databases (formula_1 has 14 tables).
+    - "retrieval"    -- embedding retrieval plus deterministic join-key
+      injection, zero linking calls. The middle path: narrower than "full",
+      far cheaper than the loop.
+
+    use_orchestrator is kept for backwards compatibility -- False maps to
+    "full", which is what it always meant.
     """
+    if not use_orchestrator and schema_mode == "orchestrator":
+        schema_mode = "full"
+    if schema_mode not in ("orchestrator", "full", "retrieval"):
+        raise ValueError(f"unknown schema_mode {schema_mode!r}")
+    if schema_mode == "retrieval" and embedding_index is None:
+        raise ValueError("schema_mode='retrieval' requires an embedding_index")
+
     schema_cache: dict[str, DatabaseSchema] = {}
 
     def predict_fn(question: Question, executor: SQLExecutor) -> tuple[str, int, int, list[str], list[str]]:
@@ -43,7 +62,7 @@ def make_predict_fn(
         total_calls = 0
         trace: list[str] = []
 
-        if use_orchestrator:
+        if schema_mode == "orchestrator":
             linking = run_schema_linking(
                 client=orchestrator_client,
                 executor=executor,
@@ -57,9 +76,21 @@ def make_predict_fn(
             final_schema = linking.final_schema
             total_calls += linking.num_llm_calls
             trace += linking.stage_trace
+        elif schema_mode == "retrieval":
+            final_schema = retrieval_only_schema(
+                schema=schema,
+                question=question.question,
+                evidence=question.evidence,
+                embedding_index=embedding_index,
+                top_k=retrieval_top_k,
+            )
+            trace.append(
+                f"schema:retrieval_top{retrieval_top_k}:"
+                f"{len(final_schema)} tables/{sum(len(c) for c in final_schema.values())} columns"
+            )
         else:
             final_schema = {t.name: [c.name for c in t.columns] for t in schema.tables}
-            trace.append("orchestrator:skipped")
+            trace.append("schema:full")
 
         writer_result = run_writer(
             client=writer_client,

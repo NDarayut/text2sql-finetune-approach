@@ -70,7 +70,10 @@ def main() -> None:
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--self-consistency-n", type=int, default=1)
     parser.add_argument("--exhausted-fallback", choices=["first", "last"], default="first")
-    parser.add_argument("--no-orchestrator", action="store_true")
+    parser.add_argument("--schema-mode", choices=["orchestrator", "full", "retrieval"],
+                        default="orchestrator",
+                        help="how the writer's schema is chosen; see src/pipeline.make_predict_fn")
+    parser.add_argument("--retrieval-top-k", type=int, default=25)
     parser.add_argument("--confirm", action="store_true", help="re-enable the CONFIRM stage (off by default; measured to change no outcomes)")
     parser.add_argument("--writer-url", default="http://localhost:8000")
     parser.add_argument("--orchestrator-url", default="http://localhost:8001")
@@ -89,7 +92,8 @@ def main() -> None:
         orchestrator_client=VLLMClient(base_url=args.orchestrator_url, model="orchestrator"),
         writer_client=VLLMClient(base_url=args.writer_url, model="writer"),
         embedding_index=index,
-        use_orchestrator=not args.no_orchestrator,
+        schema_mode=args.schema_mode,
+        retrieval_top_k=args.retrieval_top_k,
         max_rounds=args.max_rounds,
         self_consistency_n=args.self_consistency_n,
         exhausted_fallback=args.exhausted_fallback,
