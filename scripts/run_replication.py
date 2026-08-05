@@ -55,13 +55,41 @@ from scripts.measure_diversity import evaluate_candidates, vote  # noqa: E402
 from scripts.run_stratified import SQLITE_ROOT, stratified_sample  # noqa: E402
 from src.execution.schema_introspection import DatabaseSchema, introspect  # noqa: E402
 from src.execution.sqlite_adapter import SQLiteExecutor  # noqa: E402
-from src.llm.client import VLLMClient  # noqa: E402
+from src.llm.client import VLLMClient, parse_json_response  # noqa: E402
+from src.writer import prompts  # noqa: E402
 from src.writer.ddl_prompt import (  # noqa: E402
     collect_distinct_values,
     ddl_sql_prompt,
     format_schema_ddl,
     parse_think_answer,
 )
+from src.writer.loop import _extract_sql, _value_docs  # noqa: E402
+
+
+def json_sql_prompt(question: str, evidence: str | None, schema_text: str) -> list[dict]:
+    """Our output format -- one JSON object, no reasoning -- over an
+    already-rendered schema string, so schema rendering and output format vary
+    independently across the 2x2 instead of being welded together."""
+    evidence_line = f"\nHint/evidence: {evidence}" if evidence else ""
+    user = f"""Question: {question}{evidence_line}
+
+Schema (only use these tables/columns):
+{schema_text}
+
+Write a single SQLite SELECT query that answers the question.
+
+Respond as JSON: {{"sql": "SELECT ..."}}"""
+    return [
+        {"role": "system", "content": prompts.SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+def parse_json_sql(text: str) -> str:
+    try:
+        return _extract_sql(parse_json_response(text))
+    except Exception:
+        return ""
 
 
 def main() -> None:
@@ -74,6 +102,15 @@ def main() -> None:
                         help="writer-base = no SFT adapter (the paper's setting); writer = with adapter")
     parser.add_argument("--max-tokens", type=int, default=2048, help="reasoning needs room, unlike JSON mode")
     parser.add_argument("--sample-values", type=int, default=3)
+    # The 2x2 that attributes the gap. Our 40.9% differs from the paper in four
+    # ways at once (schema format, output format, pipeline, adapter); running
+    # only the all-four-changed arm cannot say which one mattered. Every arm
+    # here holds pipeline=none and model=base, so the two flags below are the
+    # only things that vary.
+    parser.add_argument("--schema-format", choices=["ddl", "bullet"], default="ddl",
+                        help="ddl = CREATE TABLE with types/PK/FK/values; bullet = our prompts.format_schema")
+    parser.add_argument("--output-format", choices=["think", "json"], default="think",
+                        help="think = <think>/<answer> reasoning; json = our response_format={'sql':...}")
     parser.add_argument("--run-name", default="replication")
     parser.add_argument("--writer-url", default="http://localhost:8000")
     args = parser.parse_args()
@@ -82,32 +119,48 @@ def main() -> None:
     db_ids = sorted({q.db_id for q in sample})
     print(f"{len(sample)} questions across {len(db_ids)} databases")
     print(f"model={args.model} n={args.n} temperature={args.temperature}")
-    print("config: full-schema DDL, <think>/<answer>, no orchestrator/explore/repair\n")
+    print(f"config: schema={args.schema_format} output={args.output_format}, "
+          "full schema, no orchestrator/explore/repair\n")
 
     executor = SQLiteExecutor(SQLITE_ROOT)
     schemas: dict[str, DatabaseSchema] = {}
-    ddls: dict[str, str] = {}
+    rendered: dict[str, str] = {}
     for db_id in db_ids:
         schemas[db_id] = introspect(executor, db_id)
         distinct = collect_distinct_values(executor, schemas[db_id], max_values=args.sample_values)
-        ddls[db_id] = format_schema_ddl(schemas[db_id], None, distinct)
-    print(f"DDL built for {len(ddls)} databases\n")
+        if args.schema_format == "ddl":
+            rendered[db_id] = format_schema_ddl(schemas[db_id], None, distinct)
+        else:
+            # our format, over the same full schema, so schema *scope* is held
+            # constant and only the rendering differs
+            full = {t.name: [c.name for c in t.columns] for t in schemas[db_id].tables}
+            rendered[db_id] = prompts.format_schema(full, _value_docs(schemas[db_id]))
+    print(f"schema rendered for {len(rendered)} databases\n")
 
     client = VLLMClient(base_url=args.writer_url, model=args.model)
 
-    run_dir = RESULTS_ROOT / f"{args.run_name}_{args.model}_n{args.n}_t{args.temperature}"
+    run_dir = RESULTS_ROOT / (
+        f"{args.run_name}_{args.model}_{args.schema_format}_{args.output_format}"
+        f"_n{args.n}_t{args.temperature}"
+    )
     run_dir.mkdir(parents=True, exist_ok=True)
     records_path = run_dir / "predictions.jsonl"
     records_path.write_text("")
+
+    use_json = args.output_format == "json"
+    build_prompt = json_sql_prompt if use_json else ddl_sql_prompt
+    parse_sql = parse_json_sql if use_json else parse_think_answer
 
     records = []
     started = time.time()
     for i, question in enumerate(sample, 1):
         gold_result = executor.execute(question.gold_sql, db_id=question.db_id)
-        messages = ddl_sql_prompt(question.question, question.evidence, ddls[question.db_id])
+        messages = build_prompt(question.question, question.evidence, rendered[question.db_id])
 
-        greedy_text = client.chat(messages, temperature=0.0, max_tokens=args.max_tokens).text
-        greedy_sql = parse_think_answer(greedy_text)
+        greedy_text = client.chat(
+            messages, temperature=0.0, max_tokens=args.max_tokens, json_mode=use_json
+        ).text
+        greedy_sql = parse_sql(greedy_text)
         greedy_result = executor.execute(greedy_sql, db_id=question.db_id) if greedy_sql else None
         greedy_correct = bool(
             greedy_result and greedy_result.success and score("bird", greedy_result, gold_result)
@@ -125,9 +178,10 @@ def main() -> None:
 
         if args.n > 1:
             response = client.chat(
-                messages, temperature=args.temperature, max_tokens=args.max_tokens, n=args.n
+                messages, temperature=args.temperature, max_tokens=args.max_tokens,
+                json_mode=use_json, n=args.n,
             )
-            sqls = [s for s in (parse_think_answer(t) for t in response.texts) if s]
+            sqls = [s for s in (parse_sql(t) for t in response.texts) if s]
             candidates = evaluate_candidates(sqls, executor, question, gold_result)
             groups = vote(candidates)
             record.update({
@@ -156,7 +210,7 @@ def main() -> None:
         "model": args.model,
         "n_samples": args.n,
         "temperature": args.temperature,
-        "config": "full-schema DDL, think/answer, no pipeline",
+        "config": f"schema={args.schema_format}, output={args.output_format}, full schema, no pipeline",
         "parse_rate": sum(r["greedy_parsed"] for r in records) / total,
         "execute_rate": sum(r["greedy_executed"] for r in records) / total,
         "greedy_accuracy": sum(r["greedy_correct"] for r in records) / total,
