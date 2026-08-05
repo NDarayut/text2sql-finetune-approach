@@ -488,14 +488,34 @@ Our 40.9% differs from the paper in four ways at once — schema format, output 
 
 | Arm | Schema | Output | Isolates | EX (n=88) |
 |---|---|---|---|---|
-| A | bullet list | JSON | our format, no pipeline — **the missing control** | |
-| B | DDL | JSON | schema format alone | |
-| C | bullet list | `<think>` | reasoning alone | |
-| D | DDL | `<think>` | the paper's config | |
+| A | bullet list | JSON | our format, no pipeline — **the missing control** | (running) |
+| B | DDL | JSON | schema format alone | (queued) |
+| C | bullet list | `<think>` | reasoning alone | (queued) |
+| D | DDL | `<think>` | the paper's config | **40.9%** (parse 100%, execute 83%) |
 
 Arm A vs. our 40.9% measures what the entire pipeline is worth. Arm D vs. A measures what the paper's format is worth.
 
 Reading guide fixed before the run: **D ≫ A** → rebuild the writer around DDL + reasoning and retrain the adapter (it was trained on a format we would be dropping). **A ≈ 40.9%** → the pipeline adds nothing regardless of format. **All ≈ 41%** → the format is not the gap; suspect our slice or AWQ quantization, and test against a random BIRD-dev slice next.
+
+### Arm D result: 40.9%, identical to the full pipeline
+
+The paper's configuration, with **none** of our machinery — no schema linker, no SFT adapter, no repair layer, no retry loop — scores **36/88, exactly the same as our full pipeline**. Everything built in Phases 3–5 nets to zero against a plain writer given a well-formatted prompt.
+
+But the two configurations are not solving the same questions:
+
+| | count |
+|---|---|
+| both correct | 24 |
+| **only the paper's format** | **12** |
+| **only our full pipeline** | **12** |
+| neither | 40 |
+| union | **48/88 = 54.5%** |
+
+A perfectly symmetric split. The identical score is a coincidence of two systems with different strengths, not two routes to the same answers — and their union is 13.6 points above either. That reframes the next move: the question is no longer "which config is better" (they are equal) but **what each one knows that the other does not**, and whether it can be combined.
+
+This is also the first result that makes our 40.9% interpretable. Two independent configurations landing on the same number makes "our stratified 88 is simply harder than BIRD dev average" the leading explanation for the gap against the paper's published 62.18%, ahead of any defect in our pipeline. That is a testable claim: run the same config on a random BIRD-dev slice and compare to their number directly. **Until that is run, the 21-point gap remains unattributed.**
+
+Caveat: 12 vs 12 on n=88 is a small-sample split; the symmetry is likely partly luck, and the union figure is an oracle ceiling, not an achievable score without a selection mechanism that has never worked here (`n_lost_to_selection` = 0 across five runs means our selection has never been the binding constraint — but it has also never had two genuinely different candidate sources to choose between).
 
 ### A latent crash found on the way
 
