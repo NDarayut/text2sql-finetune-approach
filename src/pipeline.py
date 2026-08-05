@@ -12,6 +12,12 @@ from src.execution.schema_introspection import DatabaseSchema, introspect
 from src.llm.client import LLMClient
 from src.orchestrator.schema_linking import retrieval_only_schema, run_schema_linking
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
+from src.writer.csc import (
+    DEFAULT_N_GENERATE,
+    DEFAULT_N_REVISE,
+    DEFAULT_TOP_K_GROUPS,
+    run_csc_writer,
+)
 from src.writer.ddl_writer import (
     DDLSchemaCache,
     run_ddl_writer,
@@ -27,6 +33,9 @@ def make_predict_fn(
     embedding_index: SchemaEmbeddingIndex | None = None,
     use_orchestrator: bool = True,
     writer_mode: str = "ddl",
+    csc_n_generate: int = DEFAULT_N_GENERATE,
+    csc_n_revise: int = DEFAULT_N_REVISE,
+    csc_top_k_groups: int = DEFAULT_TOP_K_GROUPS,
     schema_mode: str = "orchestrator",
     retrieval_top_k: int = 25,
     recall_safety_top_k: int = 0,
@@ -52,6 +61,9 @@ def make_predict_fn(
     - "ensemble" -- "ddl" plus a second generation under the old bullet/JSON
       format, voting on the executed result. Targets the 12-vs-12 disjointness
       between the two formats. Unmeasured.
+    - "csc"      -- CSC-SQL's inference method: sample n, group by executed
+      result, merge-revise the top two groups, vote over the revisions. Two LLM
+      requests. Everything from the paper except GRPO. Unmeasured.
     - "legacy"   -- the APEX-SQL EXPLORE/REFINE/SQL/CONFIRM loop below, kept so
       every earlier measurement stays reproducible. schema_mode applies.
 
@@ -69,7 +81,7 @@ def make_predict_fn(
     use_orchestrator is kept for backwards compatibility -- False maps to
     "full", which is what it always meant.
     """
-    if writer_mode not in ("ddl", "ensemble", "legacy"):
+    if writer_mode not in ("ddl", "ensemble", "csc", "legacy"):
         raise ValueError(f"unknown writer_mode {writer_mode!r}")
     if not use_orchestrator and schema_mode == "orchestrator":
         schema_mode = "full"
@@ -88,7 +100,7 @@ def make_predict_fn(
             schema_cache[question.db_id] = introspect(executor, question.db_id)
         schema = schema_cache[question.db_id]
 
-        if writer_mode in ("ddl", "ensemble"):
+        if writer_mode in ("ddl", "ensemble", "csc"):
             cache = ddl_caches.setdefault(id(executor), DDLSchemaCache(executor, sample_values))
             common = dict(
                 client=writer_client,
@@ -105,6 +117,15 @@ def make_predict_fn(
                     **common,
                     retrieval_top_k=retrieval_top_k,
                     self_consistency_n=self_consistency_n,
+                    temperature=temperature,
+                )
+            elif writer_mode == "csc":
+                result = run_csc_writer(
+                    **common,
+                    retrieval_top_k=retrieval_top_k,
+                    n_generate=csc_n_generate,
+                    n_revise=csc_n_revise,
+                    top_k_groups=csc_top_k_groups,
                     temperature=temperature,
                 )
             else:

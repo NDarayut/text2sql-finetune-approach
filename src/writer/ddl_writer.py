@@ -33,6 +33,7 @@ measuring, not assuming.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 
 from src.execution.base import SQLExecutor
 from src.execution.schema_introspection import DatabaseSchema
@@ -98,22 +99,35 @@ def _effective_schema(schema: DatabaseSchema, final_schema: dict[str, list[str]]
     return {t.name: [c.name for c in t.columns] for t in schema.tables}
 
 
-def _pick_by_vote(
+@dataclass
+class ResultGroup:
+    """Candidates that returned identical rows, i.e. one distinct answer."""
+
+    sql: str  # representative: the earliest-sampled member
+    votes: int
+    result: object  # ExecutionResult of the representative
+    first_index: int
+
+
+def group_by_result(
     sqls: list[str], executor: SQLExecutor, db_id: str
-) -> tuple[str, str, list[str]]:
-    """Groups candidates by their executed result and returns the largest
-    group's representative.
+) -> tuple[list[ResultGroup], list[str]]:
+    """Groups candidates by executed result, largest group first.
 
     Grouping is by result, not SQL text -- the same equality BIRD's scorer uses
-    -- so two differently-written queries that return the same rows reinforce
-    each other instead of splitting the vote. Non-executing candidates never
-    form a group, so a broken query cannot win. Ties break toward the earliest
-    candidate.
+    -- so two differently-written queries returning the same rows reinforce each
+    other instead of splitting the vote. Non-executing candidates never form a
+    group, so a broken query can never win. Ties break toward the earliest
+    sampled candidate.
+
+    Returns (groups, every distinct SQL seen) -- the second is what the harness
+    scores for oracle-over-candidates.
     """
     candidates: list[str] = []
     counts: Counter = Counter()
     first_seen: dict = {}
     representative: dict = {}
+    results: dict = {}
 
     for i, sql in enumerate(sqls):
         if not sql:
@@ -128,15 +142,26 @@ def _pick_by_vote(
         if signature not in representative:
             representative[signature] = sql
             first_seen[signature] = i
+            results[signature] = result
 
-    if not counts:
-        # Nothing executed. Return the first parsed candidate so the harness
-        # scores a real (wrong) query rather than an empty string, which would
-        # conflate "generated nothing" with "generated something broken".
+    groups = [
+        ResultGroup(representative[s], counts[s], results[s], first_seen[s])
+        for s in sorted(counts, key=lambda s: (-counts[s], first_seen[s]))
+    ]
+    return groups, candidates
+
+
+def _pick_by_vote(
+    sqls: list[str], executor: SQLExecutor, db_id: str
+) -> tuple[str, str, list[str]]:
+    """Largest result group's representative, or -- when nothing executed -- the
+    first parsed candidate, so the harness scores a real (wrong) query rather
+    than an empty string, which would conflate "generated nothing" with
+    "generated something broken"."""
+    groups, candidates = group_by_result(sqls, executor, db_id)
+    if not groups:
         return (candidates[0] if candidates else ""), "no_executable_candidate", candidates
-
-    signature = min(counts, key=lambda s: (-counts[s], first_seen[s]))
-    return representative[signature], f"vote:{counts[signature]}/{len(sqls)}", candidates
+    return groups[0].sql, f"vote:{groups[0].votes}/{len(sqls)}", candidates
 
 
 def run_ddl_writer(

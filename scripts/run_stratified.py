@@ -68,10 +68,15 @@ def main() -> None:
     parser.add_argument("--per-db", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--run-name", default="stratified")
-    parser.add_argument("--writer-mode", choices=["ddl", "ensemble", "legacy"], default="ddl",
+    parser.add_argument("--writer-mode", choices=["ddl", "ensemble", "csc", "legacy"], default="ddl",
                         help="ddl = 1-call DDL+reasoning writer (default since the format "
                              "ablation); ensemble = ddl plus a bullet/JSON candidate, voted; "
+                             "csc = CSC-SQL inference (sample, group, merge-revise top 2, vote); "
                              "legacy = the APEX-SQL EXPLORE/REFINE/SQL/CONFIRM loop")
+    parser.add_argument("--csc-n-generate", type=int, default=8, help="CSC stage-1 samples")
+    parser.add_argument("--csc-n-revise", type=int, default=8, help="CSC merge-revision samples")
+    parser.add_argument("--csc-top-k-groups", type=int, default=2,
+                        help="vote groups fed to merge revision; the paper finds 2 best")
     parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET,
                         help="narrow the schema only when its DDL exceeds this (ddl/ensemble)")
     parser.add_argument("--temperature", type=float, default=0.8,
@@ -103,6 +108,9 @@ def main() -> None:
         writer_client=VLLMClient(base_url=args.writer_url, model="writer"),
         embedding_index=index,
         writer_mode=args.writer_mode,
+        csc_n_generate=args.csc_n_generate,
+        csc_n_revise=args.csc_n_revise,
+        csc_top_k_groups=args.csc_top_k_groups,
         token_budget=args.token_budget,
         temperature=args.temperature,
         schema_mode=args.schema_mode,

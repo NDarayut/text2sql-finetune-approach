@@ -128,6 +128,9 @@ verify rather than assume.
 | `writer_mode` switch | `src/pipeline.py` | done, defaults to `"ddl"` |
 | `--writer-mode` / `--token-budget` / `--temperature` | `scripts/run_stratified.py` | done |
 | Table-only hallucination repair | `src/repair/hallucination.py` | done (see below) |
+| Result-group dataclass + `group_by_result` | `src/writer/ddl_writer.py` | done |
+| CSC-SQL inference (sample → group → merge-revise → vote) | `src/writer/csc.py` | done, **unmeasured** |
+| Full BIRD-dev benchmark, resumable | `scripts/run_bird_dev.py` | done, not yet run |
 
 `writer_mode="legacy"` preserves the full APEX-SQL loop so every prior
 measurement stays reproducible; nothing was deleted.
@@ -173,32 +176,118 @@ ensemble underperforms.
 sampling has headroom at the new baseline is unmeasured, and the one measurement
 we have said it does not.
 
+## CSC-SQL, implemented (everything except GRPO)
+
+`src/writer/csc.py`, selected with `--writer-mode csc`. Three stages, the
+paper's defaults (N=8, M=8, top-2 groups, T=0.8):
+
+1. Sample N candidates in one vLLM request, repair each, execute, group by
+   result signature.
+2. **If all samples agree, return immediately** — the paper skips revision when
+   candidates are consistent, and with no second group revision could only
+   introduce error.
+   Otherwise take the top two groups and send both SQLs **with the rows each
+   returned** to a merge-revision call producing M candidates.
+3. Vote over the M revisions; return the winner.
+
+Two LLM requests total, not N+M round trips — vLLM samples n sequences from one
+shared prefill.
+
+### Why this is worth running despite REFINE's 0%
+
+REFINE asks *"here is your wrong SQL, fix it"*: the input is the model's opinion
+of its own output, which at 7B carries no information — measured at 0%
+conversion three separate times. Merge revision asks *"here are two different
+answers and the rows each actually returned, which is right?"*: the input is
+external, deterministic evidence, and the task is discrimination, not
+self-assessment. Different mechanism, so the REFINE result does not predict it.
+
+### What it is gated on, stated up front
+
+- **Diversity.** The paper's own Limitations section says CSC needs it. If every
+  sample lands in one group, stage 2 never runs and `csc` degenerates to `ddl`.
+  Our one measurement (n=3, T=0.6, old pipeline) said diversity is low; the
+  `csc:unanimous:skipped_revision` trace tag counts exactly how often that
+  happens, so the run reports its own applicability.
+- **The reviser is untrained.** Their Table 2 shows an *untrained* merge-revision
+  model often degrades results; most of their gain comes from GRPO-training it.
+  **Expect ~+2 points at 7B from the inference-only version, not the headline
+  71.72%.**
+
+### Failure paths, all explicit
+
+| situation | behaviour | trace tag |
+|---|---|---|
+| all samples agree | return top group, 1 call | `csc:unanimous:skipped_revision` |
+| revisions unparseable | keep pre-revision leader | `csc:revision_unparseable:fell_back_to_top1` |
+| revisions all fail to execute | keep pre-revision leader | `csc:revisions_unexecutable:kept_top1` |
+| nothing executes at all | return first parsed candidate | `csc:no_executable_candidate` |
+| revision changes the answer | return revision | `csc:revised:M/N:changed_answer` |
+
+Revision can never replace a working query with a broken one. All six paths
+verified against a stub client.
+
+## Benchmarking on full BIRD dev
+
+`scripts/run_bird_dev.py` — the run that makes our numbers comparable to
+published ones. Everything measured so far has been the stratified 88, a
+screening slice: it says whether a change helps, not where we stand.
+
+**Resumable**, because a full-dev run is hours long and losing it at question
+1,200 would cost more than the measurement is worth. Predictions append as they
+complete; re-invoking the same `--run-name` skips finished qids. A truncated
+final line from a killed run is dropped rather than fatal. A per-question
+exception is recorded and stepped over rather than ending the run.
+
+Reports EX, oracle EX, lost-to-selection, execute rate, calls, latency, and
+breakdowns by difficulty and by database, against the published reference points.
+
+Extrapolated cost from ~4 q/min on the 88:
+
+| mode | requests/q | full dev (1,534) |
+|---|---|---|
+| `ddl` | 1 | ~6–7 h |
+| `ensemble` | 2 | ~11 h |
+| `csc` | 2 (8+8 sequences) | considerably longer — use `--limit` |
+| `legacy` | 7.3 calls | ~30 h, not recommended |
+
+**Recommended order:** `ddl` on full dev first — it is the new default, the
+cheapest, and it alone answers the question that blocks everything else
+(is our stratified 88 simply hard?). Then `csc` and `ensemble` on `--limit 400`,
+which separates configurations differing by more than ~4 points at a third of
+the cost.
+
 ## Ordered next steps
 
-1. **Validate the harness.** Run arm D on a random BIRD-dev slice (n≈200) and
-   compare against CSC-SQL's published 62.18% SC@8 / ~58% SC@4. *This is the
-   highest-value measurement remaining.* Until it runs, we cannot tell whether
-   our 40.9% means "our stack is 20 points down" or "our stratified 88 is 20
-   points harder than dev average", and those imply opposite responses. Every
-   step below is contingent on it.
+1. **Full BIRD dev, `--writer-mode ddl`.** ~6–7 hours, resumable.
+   `uv run python scripts/run_bird_dev.py --writer-mode ddl --run-name devfull_ddl`
+   *The highest-value measurement remaining.* Until it runs we cannot tell
+   whether 40.9% means "our stack is 20 points down" or "our stratified 88 is 20
+   points harder than dev average", and those imply opposite responses.
+   Everything below is contingent on it.
 
-2. **EXPLORE ablation** on arm D — one run, settles whether data profiling still
-   pays once the schema carries example values.
+   Run it with `--writer-model writer-base` first: the SFT adapter was trained on
+   the bullet+JSON format this architecture drops, so the base weights are the
+   honest reference for the new path.
 
-3. **Repair-layer ablation** on arm D — same question for [4].
+2. **`--writer-mode csc --limit 400`.** Reports how often revision even
+   triggered (`csc:unanimous:skipped_revision`), which is the diversity
+   measurement and the gate on GRPO, obtained as a side effect of running the
+   method rather than as a separate experiment.
 
-4. **Format ensemble** — generate under both the DDL and bullet formats, group by
-   execution result, vote. Motivated by the 12-vs-12 disjointness, and it uses
-   the grouping machinery `self_consistent_sql` already has. This is the
-   project's own finding, not the paper's, and it is cheap: 2 calls.
+3. **`--writer-mode ensemble --limit 400`** — the format-diversity idea, which is
+   ours rather than the paper's.
 
-5. **Self-consistency @8, T=0.8** on the winning config, reporting SC@8,
-   major_top2@8 and pass@8 — the measurement that gates CSC-SQL's merge-revision
-   and GRPO together. Deferred deliberately: it is the paper's biggest single
-   gain, but it is worth more once the base config is settled.
+4. **EXPLORE and repair ablations** — does data profiling still pay once the
+   schema carries example values, and does identifier repair still fire once the
+   model reads real DDL? Both expected to shrink; verify rather than assume.
 
-6. **Adapter decision** — retrain on the DDL+reasoning format, or drop. Contingent
-   on (1); if our slice is simply hard, the existing SFT gain may still hold.
+5. **Adapter decision** — retrain on DDL+reasoning, or drop. Contingent on (1).
+
+6. **GRPO** — only if (2) shows the samples disagree usefully. It is the paper's
+   largest single gain and the one component not implemented, but it is also
+   days of work and it needs within-group reward variance to produce any
+   gradient at all.
 
 ## What this does not claim
 
