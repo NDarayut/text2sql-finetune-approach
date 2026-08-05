@@ -35,3 +35,7 @@ secrets.yaml
 .DS_Store
 .idea/
 .vscode/
+
+# training artifacts (adapters/merged weights are large and reproducible)
+out/
+data/sft/

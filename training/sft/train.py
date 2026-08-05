@@ -81,7 +81,7 @@ def train(args: argparse.Namespace) -> None:
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.03,
+        warmup_steps=20,  # warmup_ratio is deprecated in transformers 5.x
         logging_steps=10,
         eval_strategy="steps",
         eval_steps=args.eval_steps,
@@ -147,8 +147,12 @@ def main() -> None:
     parser.add_argument("--data", default="data/sft/bird_train.jsonl")
     parser.add_argument("--out", default="out/sft-adapter")
     parser.add_argument("--epochs", type=float, default=2.0)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--grad-accum", type=int, default=16)
+    # measured on one 4070 Ti SUPER at seq 1536: batch 1 = 0.97 samples/s,
+    # batch 4 = 1.05, batch 8 = CUDA OOM. The card is compute-bound, not
+    # memory-bound, so batch 4 is the top of a very flat curve -- don't expect
+    # throughput from raising it.
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lora-r", type=int, default=32)
     # measured over the built corpus: p99 = 1193 tokens, max = 1404. A 4096 cap
