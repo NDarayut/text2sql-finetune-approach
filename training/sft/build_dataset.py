@@ -66,6 +66,13 @@ TRAIN_DIR = "data/bird/train"
 TRAIN_SQLITE_ROOT = "data/bird/train/train_databases"
 EXPLORE_ROW_LIMIT = 10
 MAX_EXPLORE_QUERIES = 2
+# DISTINCT over a whole column is a full table scan, which is free on BIRD-dev
+# (largest db ~300MB) and ruinous on BIRD-train (several databases exceed 4GB;
+# a single probe ran for minutes). Probing a bounded prefix instead keeps corpus
+# generation tractable and costs nothing that matters: the point of the block is
+# to show the model what a column's stored values *look like* -- 'F'/'T' rather
+# than 'Yes'/'No' -- and a 50k-row prefix answers that as well as a full scan.
+EXPLORE_SCAN_LIMIT = 50_000
 
 
 def gold_schema(gold_sql: str, schema: DatabaseSchema) -> dict[str, list[str]]:
@@ -185,7 +192,13 @@ def build_exploration_summary(
     targets = targets[:MAX_EXPLORE_QUERIES]
     lines = []
     for table, column in targets:
-        query = f"SELECT DISTINCT `{column}` FROM `{table}` LIMIT {EXPLORE_ROW_LIMIT}"
+        # the displayed query is the one actually executed -- the training block
+        # must not show the model a probe that wasn't run
+        query = (
+            f"SELECT DISTINCT `{column}` FROM "
+            f"(SELECT `{column}` FROM `{table}` LIMIT {EXPLORE_SCAN_LIMIT}) "
+            f"LIMIT {EXPLORE_ROW_LIMIT}"
+        )
         result = executor.execute(query, db_id=db_id, row_limit=EXPLORE_ROW_LIMIT)
         if result.success:
             lines.append(f"`{query}` -> {result.rows}")

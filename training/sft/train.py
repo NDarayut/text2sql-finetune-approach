@@ -151,7 +151,11 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lora-r", type=int, default=32)
-    parser.add_argument("--max-seq-len", type=int, default=4096)
+    # measured over the built corpus: p99 = 1193 tokens, max = 1404. A 4096 cap
+    # would pad/allocate ~3x wider than anything in the data, so this is chosen
+    # from the distribution rather than from habit -- re-check if the schema
+    # block, guidance library, or exploration budget grows.
+    parser.add_argument("--max-seq-len", type=int, default=1536)
     parser.add_argument("--eval-fraction", type=float, default=0.02)
     parser.add_argument("--eval-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=0)
