@@ -1,0 +1,153 @@
+# Target architecture after the format ablation
+
+Written 2026-08-05, immediately after the 2x2 ablation. Everything here is
+grounded in a measurement on the stratified 88; where it is not, it says so.
+
+## What the ablation established
+
+All arms: `writer-base` (no SFT adapter), full schema, greedy, **no pipeline** —
+no orchestrator, no EXPLORE, no repair, no retry.
+
+| Arm | Schema | Output | EX | Executes |
+|---|---|---|---|---|
+| A | bullet list | JSON | 33.0% | 77% |
+| B | **DDL** | JSON | 37.5% | 75% |
+| C | bullet list | **`<think>`** | 37.5% | 74% |
+| D | **DDL** | **`<think>`** | **40.9%** | **83%** |
+| — | our full pipeline (7.3 calls/q) | | 40.9% | — |
+
+**The two factors are independent and additive.** DDL is worth +4.5 with JSON
+output and +3.4 with reasoning; reasoning is worth +4.5 with the bullet list and
++3.4 with DDL. Interaction term: −1.1%, i.e. zero within noise. Each can be
+adopted alone for roughly half the gain.
+
+**Our entire pipeline buys the same +7.9 points as the prompt format, at 7.3 LLM
+calls per question instead of 1.** That is the central finding. Phases 3–5 were
+not wasted effort in the sense of producing nothing — they produced +7.9 — but
+every point of it is available from a prompt change.
+
+### The complementarity finding
+
+Configurations that tie in aggregate disagree heavily per question:
+
+| pair | both | only first | only second | union |
+|---|---|---|---|---|
+| D vs pipeline | 24 | 12 | 12 | 48/88 = **54.5%** |
+| A vs D | 22 | 7 | 14 | 43/88 = 48.9% |
+| all five configs | | | | 54/88 = **61.4%** |
+
+Two systems scoring 40.9% each, sharing only 24 of their 36 correct answers, are
+not two implementations of the same capability. **Prompt format is a stronger
+source of candidate diversity than temperature is.** Phase 4 measured temperature
+diversity as near-useless (23/42 unanimous at T=0.6; pass@8 = greedy on the
+11-question smoke test), while format diversity is 12-vs-12 disjoint. This
+inverts CSC-SQL's assumption and is the most actionable thing the ablation
+produced.
+
+Caveat, stated plainly: union figures are oracle ceilings. `n_lost_to_selection`
+has been 0 across five runs, so our selection logic has never lost a point — but
+it has also never been offered two genuinely different candidate sources. Whether
+any of the 13.6-point union gap is harvestable is unmeasured.
+
+## Target architecture
+
+```
+  question + evidence
+          |
+  [1] schema rendering ......... DDL: types, PK, FK, descriptions,
+          |                      bounded-scan distinct values
+          |                      (full schema when it fits the context)
+          |
+  [2] schema linking ........... CONDITIONAL -- only when the DDL exceeds a
+          |                      token budget. Retrieval + deterministic
+          |                      PK/FK injection, not the H-V loop.
+          |
+  [3] writer ................... <think> reasoning -> <answer> SQL, 1 call
+          |
+  [4] deterministic repair ..... identifier resolution, quoting, literal fixes
+          |                      (mechanism, not judgement)
+          |
+  [5] execute + accept
+```
+
+Five stages, one LLM call. Compare to the current pipeline's five orchestrator
+calls plus EXPLORE plus up to three writer rounds.
+
+### What each decision rests on
+
+**[1] DDL rendering — adopt.** +4.5 measured. Already implemented in
+`src/writer/ddl_prompt.py`. `introspect()` had always collected dtypes, PKs, FKs,
+descriptions and sample values; `prompts.format_schema` discarded all of it. The
+model was observed quoting a `FOREIGN KEY` line as its join path — the exact
+information the H-V loop and deterministic PK/FK injection existed to supply.
+
+**[2] Schema linking — demote to a scaling mechanism, do not delete.** All 11
+BIRD-dev databases fit in 16k context (max 7,988 tokens for
+`european_football_2`), so on this benchmark linking buys nothing and full schema
+is strictly better. But Spider 2.0-Snow's enterprise schemas will not fit, and
+that is the project's stated third benchmark. The honest role for schema linking
+is **making large schemas fit**, not improving accuracy — a claim it has failed
+to support in every measurement since Phase 3. Retrieval + PK/FK injection
+(`retrieval_only_schema`, already built) is the cheap form; the H-V loop is not.
+
+**[3] Reasoning output — adopt.** +4.5 measured, independent of [1]. Also the
+best execute rate of any arm (83% vs 74–77%), so reasoning improves
+well-formedness, not just semantics. Costs longer generations (~500 tokens vs
+~80) and looser parsing; `parse_think_answer` falls back through code fences and
+bare SELECT because a 7B drops closing tags.
+
+**[4] Deterministic repair — keep, re-measure.** Every intervention that has
+worked on this project replaced a model judgement with a mechanism, and this is
+one. But it was measured against the bullet-list format; hallucinated identifiers
+should be rarer when the model can read real DDL. Expect its value to shrink;
+verify rather than assume.
+
+**[5] What is removed**
+
+- **H-V loop** (69% of pipeline compute) — never beat a plain schema in any
+  measurement, and DDL now supplies its main output directly.
+- **REFINE / retry loop** — 0% conversion measured three separate times,
+  including post-SFT and post-prompt-fix.
+- **CONFIRM** — already default-off; scored an identical set of 14 questions with
+  and without, at 21% more calls.
+- **SFT adapter** — trained on the bullet+JSON format this architecture drops.
+  Carrying it onto a DDL prompt is a train/serve mismatch. Retrain on the new
+  format or drop; do not carry forward untested.
+- **EXPLORE** — undecided. DDL now embeds example values, which may subsume its
+  purpose. One ablation settles it.
+
+## Ordered next steps
+
+1. **Validate the harness.** Run arm D on a random BIRD-dev slice (n≈200) and
+   compare against CSC-SQL's published 62.18% SC@8 / ~58% SC@4. *This is the
+   highest-value measurement remaining.* Until it runs, we cannot tell whether
+   our 40.9% means "our stack is 20 points down" or "our stratified 88 is 20
+   points harder than dev average", and those imply opposite responses. Every
+   step below is contingent on it.
+
+2. **EXPLORE ablation** on arm D — one run, settles whether data profiling still
+   pays once the schema carries example values.
+
+3. **Repair-layer ablation** on arm D — same question for [4].
+
+4. **Format ensemble** — generate under both the DDL and bullet formats, group by
+   execution result, vote. Motivated by the 12-vs-12 disjointness, and it uses
+   the grouping machinery `self_consistent_sql` already has. This is the
+   project's own finding, not the paper's, and it is cheap: 2 calls.
+
+5. **Self-consistency @8, T=0.8** on the winning config, reporting SC@8,
+   major_top2@8 and pass@8 — the measurement that gates CSC-SQL's merge-revision
+   and GRPO together. Deferred deliberately: it is the paper's biggest single
+   gain, but it is worth more once the base config is settled.
+
+6. **Adapter decision** — retrain on the DDL+reasoning format, or drop. Contingent
+   on (1); if our slice is simply hard, the existing SFT gain may still hold.
+
+## What this does not claim
+
+- That 61.4% is reachable. It is an oracle union across five configs.
+- That the 21-point gap against the paper is explained. Step 1 tests that.
+- That APEX-SQL was a mistake to implement. It produced +7.9 points and, more
+  usefully, the instrumentation (oracle-over-candidates, stage traces, stratified
+  sampling) that made every finding here measurable. What it did not do is beat a
+  well-formatted prompt.

@@ -488,10 +488,14 @@ Our 40.9% differs from the paper in four ways at once — schema format, output 
 
 | Arm | Schema | Output | Isolates | EX (n=88) |
 |---|---|---|---|---|
-| A | bullet list | JSON | our format, no pipeline — **the missing control** | (running) |
-| B | DDL | JSON | schema format alone | (queued) |
-| C | bullet list | `<think>` | reasoning alone | (queued) |
-| D | DDL | `<think>` | the paper's config | **40.9%** (parse 100%, execute 83%) |
+| A | bullet list | JSON | our format, no pipeline — **the missing control** | **33.0%** (exec 77%) |
+| B | DDL | JSON | schema format alone | **37.5%** (exec 75%) |
+| C | bullet list | `<think>` | reasoning alone | **37.5%** (exec 74%) |
+| D | DDL | `<think>` | the paper's config | **40.9%** (exec 83%) |
+
+**Fully additive, no interaction.** DDL: +4.5 with JSON, +3.4 with reasoning. Reasoning: +4.5 with bullets, +3.4 with DDL. Interaction −1.1%, zero within noise. Each factor is adoptable alone for about half the gain.
+
+**Our full pipeline buys the same +7.9 points as the prompt format, at 7.3 LLM calls per question instead of 1.** See `docs/next_architecture.md` for the resulting design.
 
 Arm A vs. our 40.9% measures what the entire pipeline is worth. Arm D vs. A measures what the paper's format is worth.
 
