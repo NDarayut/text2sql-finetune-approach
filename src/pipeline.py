@@ -12,7 +12,13 @@ from src.execution.schema_introspection import DatabaseSchema, introspect
 from src.llm.client import LLMClient
 from src.orchestrator.schema_linking import retrieval_only_schema, run_schema_linking
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
+from src.writer.ddl_writer import (
+    DDLSchemaCache,
+    run_ddl_writer,
+    run_format_ensemble,
+)
 from src.writer.loop import run_writer
+from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET
 
 
 def make_predict_fn(
@@ -20,6 +26,7 @@ def make_predict_fn(
     writer_client: LLMClient,
     embedding_index: SchemaEmbeddingIndex | None = None,
     use_orchestrator: bool = True,
+    writer_mode: str = "ddl",
     schema_mode: str = "orchestrator",
     retrieval_top_k: int = 25,
     recall_safety_top_k: int = 0,
@@ -28,10 +35,27 @@ def make_predict_fn(
     self_consistency_n: int = 1,
     exhausted_fallback: str = "first",
     use_confirm: bool = False,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
+    sample_values: int = 3,
+    temperature: float = 0.8,
 ):
     """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
-    schema_mode selects how the writer's schema is chosen:
+    writer_mode selects the writer, and is the primary switch after the format
+    ablation:
+
+    - "ddl"      -- one LLM call: DDL schema in, <think> reasoning out,
+      deterministic repair, execute. Scored 40.9% standalone on the stratified
+      88, matching the full APEX-SQL pipeline at 1/7th the calls. Ignores
+      schema_mode: it fits the schema to a token budget itself, which is the
+      only role schema linking earned.
+    - "ensemble" -- "ddl" plus a second generation under the old bullet/JSON
+      format, voting on the executed result. Targets the 12-vs-12 disjointness
+      between the two formats. Unmeasured.
+    - "legacy"   -- the APEX-SQL EXPLORE/REFINE/SQL/CONFIRM loop below, kept so
+      every earlier measurement stays reproducible. schema_mode applies.
+
+    schema_mode selects how the writer's schema is chosen (legacy only):
 
     - "orchestrator" -- APEX-SQL's five-stage H-V loop. Costs ~69% of the
       pipeline's LLM calls.
@@ -45,6 +69,8 @@ def make_predict_fn(
     use_orchestrator is kept for backwards compatibility -- False maps to
     "full", which is what it always meant.
     """
+    if writer_mode not in ("ddl", "ensemble", "legacy"):
+        raise ValueError(f"unknown writer_mode {writer_mode!r}")
     if not use_orchestrator and schema_mode == "orchestrator":
         schema_mode = "full"
     if schema_mode not in ("orchestrator", "full", "retrieval"):
@@ -53,11 +79,43 @@ def make_predict_fn(
         raise ValueError("schema_mode='retrieval' requires an embedding_index")
 
     schema_cache: dict[str, DatabaseSchema] = {}
+    # One DDL rendering per database rather than per question; built lazily
+    # because the executor only arrives with the first question.
+    ddl_caches: dict[int, DDLSchemaCache] = {}
 
     def predict_fn(question: Question, executor: SQLExecutor) -> tuple[str, int, int, list[str], list[str]]:
         if question.db_id not in schema_cache:
             schema_cache[question.db_id] = introspect(executor, question.db_id)
         schema = schema_cache[question.db_id]
+
+        if writer_mode in ("ddl", "ensemble"):
+            cache = ddl_caches.setdefault(id(executor), DDLSchemaCache(executor, sample_values))
+            common = dict(
+                client=writer_client,
+                executor=executor,
+                schema=schema,
+                question=question.question,
+                evidence=question.evidence,
+                ddl_cache=cache,
+                embedding_index=embedding_index,
+                token_budget=token_budget,
+            )
+            if writer_mode == "ddl":
+                result = run_ddl_writer(
+                    **common,
+                    retrieval_top_k=retrieval_top_k,
+                    self_consistency_n=self_consistency_n,
+                    temperature=temperature,
+                )
+            else:
+                result = run_format_ensemble(**common)
+            return (
+                result.sql,
+                result.num_llm_calls,
+                result.num_exploration_rounds,
+                result.stage_trace,
+                result.candidate_sqls,
+            )
 
         total_calls = 0
         trace: list[str] = []

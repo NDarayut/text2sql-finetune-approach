@@ -38,6 +38,7 @@ from src.execution.sqlite_adapter import SQLiteExecutor  # noqa: E402
 from src.llm.client import VLLMClient  # noqa: E402
 from src.pipeline import make_predict_fn  # noqa: E402
 from src.schema_index.embedding_index import SchemaEmbeddingIndex  # noqa: E402
+from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET  # noqa: E402
 
 DATA_DIR = "data/bird"
 SQLITE_ROOT = "data/bird/dev_20240627/dev_databases"
@@ -67,12 +68,21 @@ def main() -> None:
     parser.add_argument("--per-db", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--run-name", default="stratified")
+    parser.add_argument("--writer-mode", choices=["ddl", "ensemble", "legacy"], default="ddl",
+                        help="ddl = 1-call DDL+reasoning writer (default since the format "
+                             "ablation); ensemble = ddl plus a bullet/JSON candidate, voted; "
+                             "legacy = the APEX-SQL EXPLORE/REFINE/SQL/CONFIRM loop")
+    parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET,
+                        help="narrow the schema only when its DDL exceeds this (ddl/ensemble)")
+    parser.add_argument("--temperature", type=float, default=0.8,
+                        help="sampling temperature when --self-consistency-n > 1")
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--self-consistency-n", type=int, default=1)
     parser.add_argument("--exhausted-fallback", choices=["first", "last"], default="first")
     parser.add_argument("--schema-mode", choices=["orchestrator", "full", "retrieval"],
                         default="orchestrator",
-                        help="how the writer's schema is chosen; see src/pipeline.make_predict_fn")
+                        help="how the writer's schema is chosen (legacy only); "
+                             "see src/pipeline.make_predict_fn")
     parser.add_argument("--retrieval-top-k", type=int, default=25)
     parser.add_argument("--confirm", action="store_true", help="re-enable the CONFIRM stage (off by default; measured to change no outcomes)")
     parser.add_argument("--writer-url", default="http://localhost:8000")
@@ -92,6 +102,9 @@ def main() -> None:
         orchestrator_client=VLLMClient(base_url=args.orchestrator_url, model="orchestrator"),
         writer_client=VLLMClient(base_url=args.writer_url, model="writer"),
         embedding_index=index,
+        writer_mode=args.writer_mode,
+        token_budget=args.token_budget,
+        temperature=args.temperature,
         schema_mode=args.schema_mode,
         retrieval_top_k=args.retrieval_top_k,
         max_rounds=args.max_rounds,

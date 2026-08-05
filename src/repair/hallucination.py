@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 
 from src.execution.schema_introspection import DatabaseSchema
-from src.execution.sql_analysis import extract_referenced_tables_columns
+from src.execution.sql_analysis import extract_referenced_tables_columns, referenced_tables
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
 
 
@@ -243,6 +243,23 @@ def autofix_hallucinations(
     """
     fixed, fixes = fix_backticked_literals(sql, schema)
     fixes = [f"literal:{f}" for f in fixes]
+
+    # Table-only pass, before the pair loop below.
+    #
+    # find_hallucinations works from extract_referenced_tables_columns, which
+    # yields (table, column) *pairs* -- so a hallucinated table that names no
+    # column is invisible to it. `SELECT * FROM members` produced an empty
+    # reference set and sailed through unrepaired even though resolve_table
+    # maps members -> member confidently. Running this first also means the
+    # pair loop sees corrected table names when it resolves columns.
+    real_tables = {t.name.lower() for t in schema.tables}
+    for table in referenced_tables(fixed):
+        if table.lower() in real_tables:
+            continue
+        real_table = resolve_table(table, schema)
+        if real_table and real_table.lower() != table.lower():
+            fixed = re.sub(rf"(?<![`\w.]){re.escape(table)}(?![`\w])", real_table, fixed)
+            fixes.append(f"{table}->{real_table}")
 
     for table, column in find_hallucinations(fixed, schema):
         real_table = resolve_table(table, schema) if table else None

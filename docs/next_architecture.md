@@ -116,6 +116,63 @@ verify rather than assume.
 - **EXPLORE** — undecided. DDL now embeds example values, which may subsume its
   purpose. One ablation settles it.
 
+## Implementation status (code written, nothing re-measured)
+
+| Component | File | State |
+|---|---|---|
+| DDL rendering + `<think>` prompt + parser | `src/writer/ddl_prompt.py` | done |
+| Context-budget schema fitting | `src/writer/schema_budget.py` | done |
+| 1-call writer | `src/writer/ddl_writer.py::run_ddl_writer` | done |
+| Format ensemble | `src/writer/ddl_writer.py::run_format_ensemble` | done, **unmeasured** |
+| Result-signature voting | `src/writer/ddl_writer.py::_pick_by_vote` | done |
+| `writer_mode` switch | `src/pipeline.py` | done, defaults to `"ddl"` |
+| `--writer-mode` / `--token-budget` / `--temperature` | `scripts/run_stratified.py` | done |
+| Table-only hallucination repair | `src/repair/hallucination.py` | done (see below) |
+
+`writer_mode="legacy"` preserves the full APEX-SQL loop so every prior
+measurement stays reproducible; nothing was deleted.
+
+### Two defects found while building this
+
+**`_result_signature` crashed on NULLs.** It sorted result rows to form a
+multiset key, which raises `TypeError: '<' not supported between instances of
+'str' and 'NoneType'` whenever a column mixes NULL with text — any LEFT JOIN,
+any sparse column. It survived the 42-question self-consistency run by luck.
+Now a `frozenset` of `(row, count)` pairs: the same multiset equality, and it
+never compares two rows.
+
+**Table-only hallucinations were invisible to repair.**
+`find_hallucinations` works from `extract_referenced_tables_columns`, which
+yields (table, column) *pairs* — so `SELECT * FROM members` produced an empty
+reference set and passed through unrepaired, even though `resolve_table`
+resolves `members → member` confidently. `autofix_hallucinations` now runs a
+table-only pass first, which also means the pair loop sees corrected table
+names when resolving columns. Verified against aliases, JOINs, already-correct
+SQL, and unresolvable names; valid multi-table SQL still passes through
+untouched.
+
+Both were latent in code the previous architecture depended on. Neither was
+caused by this refactor.
+
+### Deliberate design choices worth recording
+
+**Budget check measures the real prompt, not an approximation.**
+`fit_schema_to_budget` takes the caller's renderer as a callback, so the token
+count is of the exact DDL text the writer will receive.
+
+**Over-budget with no retriever hands over the full schema anyway**, and says so
+in the trace. A silently truncated schema missing the gold table is a worse
+failure than an overlong prompt, which at least fails loudly at the server.
+
+**The ensemble's tie-break is a prior, not a measurement.** With two candidates
+that disagree, both have one vote; the DDL query wins because it is the stronger
+arm standalone (40.9% vs 33.0%). That is the first thing to check if the
+ensemble underperforms.
+
+**Self-consistency defaults to n=1.** The machinery is wired, but whether
+sampling has headroom at the new baseline is unmeasured, and the one measurement
+we have said it does not.
+
 ## Ordered next steps
 
 1. **Validate the harness.** Run arm D on a random BIRD-dev slice (n≈200) and
