@@ -29,3 +29,11 @@ class PredictionRecord:
     num_llm_calls: int = 0
     num_exploration_rounds: int = 0
     stage_trace: list[str] | None = None  # which pipeline stages ran / what changed the answer
+    # Oracle-over-candidates: every SQL the pipeline generated for this question,
+    # and whether *any* of them would have scored. oracle_correct=True while
+    # ex_correct=False means the pipeline found the answer and then failed to
+    # return it -- accuracy lost to selection logic, not to generation. The gap
+    # between the two rates across a run is the framework's recoverable headroom.
+    candidate_sqls: list[str] | None = None
+    oracle_correct: bool = False
+    oracle_rank: int | None = None  # 1-indexed position of the first scoring candidate

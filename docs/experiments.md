@@ -248,6 +248,63 @@ That is the key structural fact about this backbone: **its errors are systematic
 
 Caveat carried forward: n=44-50 is a small sample; treat these numbers as directional. The full 1,534-question run is worth doing once, as a headline figure, after Phase 5 training — not before, since the last attempt was killed for showing no movement.
 
+### Framework defects found by code audit (the 0% retry conversion was partly plumbing)
+
+Before starting Phase 5, re-read the refine loop against the "retries convert at 0%" measurement. Three defects, none of which are backbone limitations:
+
+1. **The retry never saw its own previous query.** `prompts.sql_generation_prompt` accepted a `feedback` string but had no parameter for the previous SQL, so round 2's prompt was byte-identical to round 1's plus one sentence ("Your previous attempt had a problem: …"). Combined with `call_json`'s `temperature=0.0`, a near-identical prompt greedily decoded reproduces a near-identical query. **"The 7B re-emits a variant of the same wrong query" is the expected output of that setup for any model at any scale** — we attributed to the backbone what the plumbing was causing.
+2. **No attempt history.** `feedback` was overwritten each round, so round 3 knew only round 2's complaint, and nothing recorded or forbade already-rejected queries.
+3. **The loop could discard a correct answer.** `best_executed_sql` was overwritten on every clean execution, so "best" was really "last". With 8 of 9 correct answers confirming on round 1, a CONFIRM false-rejection of a correct round-1 query was unrecoverable: a later, worse-but-executable query silently replaced it.
+
+Fixes: the full `(sql, why_it_failed)` history is now rendered into the refine prompt with an explicit instruction not to repeat a prior attempt (`prompts.format_previous_attempts`); rounds after the first sample at `retry_temperature=0.3` while round 1 stays greedy; the exhausted-rounds fallback is configurable (`exhausted_fallback`, default `"first"`) and a repeated query is logged as `round{n}:repeated_prior_sql` so the fix is measured rather than assumed.
+
+**New instrumentation — oracle-over-candidates.** `WriterResult.candidate_sqls` carries every SQL any round produced; `eval/runner.py` scores each one and reports `oracle_execution_accuracy` and `n_lost_to_selection` next to EX. This separates two failures the single EX number conflates: never generating a correct query, versus generating one and returning something else. Verified with a synthetic predict_fn (gold placed second among candidates → EX 20%, oracle 100%, 4 lost to selection) and 4-element predict_fns still run unchanged.
+
+**Reproducibility**: the stratified sample existed only as in-session code; it is now `scripts/run_stratified.py` (4 questions × 11 dev DBs, seed 0, per-database seeding so changing `--per-db` doesn't reshuffle). Note its draw is not guaranteed identical to the earlier in-session sample, so the pre-fix baseline should be re-run through the script rather than compared against 22.7% directly.
+
+### Result: selection is not the bottleneck, and the fixes hold up
+
+Measured on the scripted stratified 44 (`scripts/run_stratified.py`, seed 0):
+
+| Config | EX | Oracle EX | Lost to selection | Avg calls | Latency |
+|---|---|---|---|---|---|
+| 3-round refine (fixed) | 31.8% (14/44) | 31.8% | **0** | 9.50 | 15.3s |
+| single round | 29.5% (13/44) | 29.5% | **0** | 7.70 | 11.0s |
+
+**`n_lost_to_selection` is 0 in every run.** There is not one question where the pipeline generated a correct query and returned a different one. The hypothesis that motivated this work — that selection logic was discarding accuracy — is **false**, and the oracle instrumentation is what settles it rather than leaving it to inference. First-scoring-candidate position was `{1: 13, 2: 1}`: of 14 correct answers, 13 were correct at round 1 and the retry path contributed exactly one.
+
+**Do not compare 31.8% to the earlier 22.7%.** The scripted sampler does not reproduce the earlier in-session draw, and single-round — whose round 1 is untouched by these fixes — also scores ~30% on it, so this draw is simply easier. The honest measure of the fixed refine loop is its delta over single-shot on identical questions: **+1 question for 23% more compute**, i.e. the same weakly-positive-to-noise result Phase 4 reported, now measured on a loop that can actually refine.
+
+**What did change**: retries are no longer structurally dead (24 questions exhausted all rounds, 2 correct, against 0/27 pre-fix), and traces show genuine `round1:confirm_rejected → round2:confirmed` recoveries. But `repeated_prior_sql` fired **26 times** — shown its own rejected queries verbatim and instructed not to repeat them, the model repeats them anyway. That is now a clean measurement of the backbone rather than an artifact of a broken prompt, and it corroborates the self-consistency finding by an independent route.
+
+**Rejected: deterministic identifier repair for hallucinated columns.** 10 of 44 questions never produce an executable query, 9 of them tripping the hallucination check. Since `_best_in_scope_match` already locates the right column, auto-rewriting instead of hinting looked like the project's "replace judgement with mechanism" principle applied again. Measured offline over the stored candidates: an unambiguous token-set rename (`release_date` → `releaseDate`) makes 3 queries execute and converts **0** to correct. The naming error was a symptom — that question needed a JOIN to `set_translations` the model never wrote. Not implemented.
+
+### CONFIRM is dead weight — now off by default
+
+| Config | EX | Correct set | Avg calls | Latency |
+|---|---|---|---|---|
+| 3-round + CONFIRM | 31.8% (14/44) | — | 9.50 | 15.3s |
+| 3-round, no CONFIRM | 31.8% (14/44) | **identical 14 questions** | 7.55 | 11.1s |
+| single round | 29.5% (13/44) | subset of the same 14 | 7.70 | 11.0s |
+
+Not merely the same score — the *same set of questions*, so CONFIRM changed no outcome whatsoever while costing 21% more LLM calls and 38% more latency. This is the fourth APEX-SQL judgement stage to measure as inert at 7B (after optional EXPLORE, hypothesis "verification" that never rejects, and self-correction), and it fits the standing pattern: asked "is your own answer right?", the model's answer carries no information. `use_confirm` now defaults to `False`; the stage is kept behind the flag rather than deleted so it can be re-tested against a trained writer in Phase 6, where its calibration may differ.
+
+Note what this does to the loop's shape: without CONFIRM, rounds only continue on a hard failure (hallucinated identifier or execution error), so exhaustion drops from 24/44 to 10/44. The refine loop is now a *mechanical* error-recovery path rather than a self-assessment one — which is the only form of it that has ever paid.
+
+### Failure taxonomy (30 failures on the stratified 44)
+
+Enabled by `candidate_sqls` persistence; no GPU or new runs needed.
+
+| Category | Count | Share |
+|---|---|---|
+| Missing a JOIN the gold query requires | 10 | 33% |
+| Does not execute at all | 8 | 27% |
+| Right tables and columns, wrong logic | 7 | 23% |
+| Wrong/missing column, same tables | 4 | 13% |
+| Omits a table gold uses | 1 | 3% |
+
+**60% of failures are relational-structure failures.** The model answers from whatever single table sits closest to the question rather than traversing to the one holding the column asked for: `MIN(EdOpsCode)` from `schools` alone where gold joins `frpm` for `` `Low Grade` `` (it aggregated the *filter* column because the answer column was one join away); `sets` alone where gold joins `set_translations`; `league_id` returned where gold joins `League` for the name. That last shape recurs — **returning the foreign key instead of joining for the human-readable value.**
+
 ## Phase 4 → Phase 5 handoff
 
 **Current state: 22.7% BIRD EX** (stratified 44 across all 11 dev databases; 20.5% before EXPLORE was made mandatory). Config: description-enriched retrieval, H-V orchestrator with narrowing synthesis, 3-round refine writer with mandatory EXPLORE, deterministic identifier repair.
@@ -261,10 +318,10 @@ Caveat carried forward: n=44-50 is a small sample; treat these numbers as direct
 **Phase 5 plan, revised from the original by the above:**
 1. Train the **writer**, not the retriever (the original plan's retriever-first ordering is contraindicated by the recall results).
 2. SFT on BIRD train split through the existing pipeline, then execution-feedback RFT/DPO — the executor and scorer already exist to generate the reward signal.
-3. The specific capability to target is what the loop demonstrably lacks: turning an execution error or a wrong result into a *materially different* query rather than a variant of the same one.
+3. ~~The specific capability to target is what the loop demonstrably lacks: turning an execution error or a wrong result into a *materially different* query rather than a variant of the same one.~~ **Corrected by the failure taxonomy above.** Error-recovery is at most 23% of failures, and the retry path converts ~1 question out of 44 however it is built. The dominant trainable deficit is **multi-table join-path construction** (60% of failures are relational-structure errors, the largest single bucket being a missing JOIN). SFT on BIRD-train targets this directly, since its gold queries are join-heavy — train that first and measure before adding execution-feedback RFT, which targets the capability the data ranks least important.
 4. Re-measure the orchestrator A/B after training. It currently costs 2.3x latency for no net EX, and that trade may change against a trained writer — it is a Phase 6 matrix cell, not a settled question.
 
-- [ ] **Separate, unaddressed finding — EXPLORE is being skipped.** Nearly every trace shows `explore:skipped`, so the writer guesses categorical encodings instead of checking them (e.g. `Virtual = 'Yes'` when the real encoding is likely `'T'`/`'F'`). This is a reasoning/grounding gap rather than a mechanical bug, deliberately not patched during the bug hunt above. Likely a real source of wrong-but-executes-cleanly answers, and a candidate lever once the schema-linking issue above is resolved.
+- [x] ~~**Separate, unaddressed finding — EXPLORE is being skipped.**~~ Fixed: EXPLORE is mandatory as of the fidelity audit above and now fires 44/44. Original note kept for history: Nearly every trace shows `explore:skipped`, so the writer guesses categorical encodings instead of checking them (e.g. `Virtual = 'Yes'` when the real encoding is likely `'T'`/`'F'`). This is a reasoning/grounding gap rather than a mechanical bug, deliberately not patched during the bug hunt above. Likely a real source of wrong-but-executes-cleanly answers, and a candidate lever once the schema-linking issue above is resolved.
 
 ## Phase 5 — LitE-SQL fine-tuning
 

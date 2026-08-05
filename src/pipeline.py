@@ -24,8 +24,10 @@ def make_predict_fn(
     narrow_synthesis_columns: bool = True,
     max_rounds: int = 3,
     self_consistency_n: int = 1,
+    exhausted_fallback: str = "first",
+    use_confirm: bool = False,
 ):
-    """Returns a predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace).
+    """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
     use_orchestrator=False skips the H-V loop and hands the writer the full
     schema directly -- the "writer only" reference point the plan's Phase 6
@@ -33,7 +35,7 @@ def make_predict_fn(
     """
     schema_cache: dict[str, DatabaseSchema] = {}
 
-    def predict_fn(question: Question, executor: SQLExecutor) -> tuple[str, int, int, list[str]]:
+    def predict_fn(question: Question, executor: SQLExecutor) -> tuple[str, int, int, list[str], list[str]]:
         if question.db_id not in schema_cache:
             schema_cache[question.db_id] = introspect(executor, question.db_id)
         schema = schema_cache[question.db_id]
@@ -69,10 +71,18 @@ def make_predict_fn(
             embedding_index=embedding_index,
             max_rounds=max_rounds,
             self_consistency_n=self_consistency_n,
+            exhausted_fallback=exhausted_fallback,
+            use_confirm=use_confirm,
         )
         total_calls += writer_result.num_llm_calls
         trace += writer_result.stage_trace
 
-        return writer_result.sql, total_calls, writer_result.num_exploration_rounds, trace
+        return (
+            writer_result.sql,
+            total_calls,
+            writer_result.num_exploration_rounds,
+            trace,
+            writer_result.candidate_sqls,
+        )
 
     return predict_fn

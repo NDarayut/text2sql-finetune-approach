@@ -26,8 +26,14 @@ from src.execution.base import SQLExecutor
 
 RESULTS_ROOT = Path(__file__).parent / "results"
 
-PredictFn = Callable[[Question, SQLExecutor], tuple[str, int, int, list[str]]]
-"""predict_fn(question, executor) -> (predicted_sql, num_llm_calls, num_exploration_rounds, stage_trace)"""
+PredictFn = Callable[[Question, SQLExecutor], tuple]
+"""predict_fn(question, executor) -> (predicted_sql, num_llm_calls, num_exploration_rounds, stage_trace)
+
+An optional 5th element, candidate_sqls, may follow: every SQL the pipeline
+generated for the question. The runner scores those separately to report oracle
+accuracy alongside EX (see PredictionRecord.oracle_correct). Four-element
+returns stay valid, so predict_fns that don't expose candidates need no change.
+"""
 
 
 def trivial_baseline(question: Question, executor: SQLExecutor) -> tuple[str, int, int, list[str]]:
@@ -73,10 +79,12 @@ def run_benchmark(
     for i, q in enumerate(questions, start=1):
         start = time.monotonic()
         try:
-            predicted_sql, n_calls, n_rounds, trace = predict_fn(q, executor)
+            predicted_sql, n_calls, n_rounds, trace, *extra = predict_fn(q, executor)
+            candidate_sqls = list(extra[0]) if extra and extra[0] else []
             error = None
         except Exception as e:  # a crashing predict_fn shouldn't kill the whole run
             predicted_sql, n_calls, n_rounds, trace = "", 0, 0, ["predict_fn_exception"]
+            candidate_sqls = []
             error = str(e)
         latency = time.monotonic() - start
 
@@ -85,6 +93,11 @@ def run_benchmark(
 
         ex_correct = score(benchmark, pred_result, gold_result) if pred_result is not None else False
         exec_error = error or (pred_result.error if pred_result and not pred_result.success else None)
+
+        # scored after the fact and never fed back into the prediction -- this is
+        # a diagnostic on the pipeline's selection logic, not an oracle the
+        # pipeline is allowed to use
+        oracle_rank = _first_scoring_candidate(benchmark, candidate_sqls, q, executor, gold_result)
 
         record = PredictionRecord(
             qid=q.qid,
@@ -98,6 +111,9 @@ def run_benchmark(
             num_llm_calls=n_calls,
             num_exploration_rounds=n_rounds,
             stage_trace=trace,
+            candidate_sqls=candidate_sqls,
+            oracle_correct=oracle_rank is not None,
+            oracle_rank=oracle_rank,
         )
         records.append(record)
 
@@ -120,6 +136,27 @@ def run_benchmark(
     return run_id
 
 
+def _first_scoring_candidate(
+    benchmark: str, candidates: list[str], q: Question, executor: SQLExecutor, gold_result
+) -> int | None:
+    """1-indexed position of the first candidate that would have scored, or None.
+
+    Executing every candidate roughly doubles a run's SQL execution count, but
+    the queries are already generated and local SQLite execution is negligible
+    next to 7B inference, so this is close to free in wall-clock terms.
+    """
+    for i, sql in enumerate(candidates, start=1):
+        if not sql:
+            continue
+        try:
+            result = executor.execute(sql, db_id=q.db_id)
+        except Exception:
+            continue
+        if result is not None and score(benchmark, result, gold_result):
+            return i
+    return None
+
+
 def _write_status(run_dir: Path, status: str, n_done: int, n_total: int) -> None:
     with open(run_dir / "status.json", "w") as f:
         json.dump({"status": status, "n_done": n_done, "n_total": n_total}, f, indent=2)
@@ -128,12 +165,17 @@ def _write_status(run_dir: Path, status: str, n_done: int, n_total: int) -> None
 def _write_summary(run_dir: Path, benchmark: str, split: str, records: list[PredictionRecord]) -> None:
     n = len(records)
     n_correct = sum(r.ex_correct for r in records)
+    n_oracle = sum(r.oracle_correct for r in records)
+    # questions where a correct query was generated but a wrong one was returned
+    n_lost_to_selection = sum(r.oracle_correct and not r.ex_correct for r in records)
     summary = {
         "benchmark": benchmark,
         "split": split,
         "n_questions": n,
         "n_correct": n_correct,
         "execution_accuracy": (n_correct / n) if n else 0.0,
+        "oracle_execution_accuracy": (n_oracle / n) if n else 0.0,
+        "n_lost_to_selection": n_lost_to_selection,
         "avg_latency_seconds": (sum(r.latency_seconds for r in records) / n) if n else 0.0,
         "avg_llm_calls": (sum(r.num_llm_calls for r in records) / n) if n else 0.0,
     }

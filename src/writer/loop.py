@@ -5,12 +5,20 @@ Enterprise's validate/search/fix folded into REFINE's feedback).
 One round = SQL (generate) -> execute -> [hallucination check ->] CONFIRM.
 EXPLORE runs once up front, not per round (APEX-SQL treats it as a
 disambiguation step before writing, not a per-retry step). REFINE is
-implicit: each round after the first passes the previous round's concrete
-failure (execution error, hallucination hint, or CONFIRM's stated issue)
-back into the SQL-generation prompt as feedback, rather than being a
-separate LLM call of its own -- collapsing REFINE into SQL's prompt keeps
-this to one LLM call per round instead of two, which matters for a 7B
-backbone's per-question latency budget.
+implicit: each round after the first passes the full history of rejected
+attempts -- each one's SQL *and* its concrete failure (execution error,
+hallucination hint, or CONFIRM's stated issue) -- back into the
+SQL-generation prompt, rather than being a separate LLM call of its own.
+Collapsing REFINE into SQL's prompt keeps this to one LLM call per round
+instead of two, which matters for a 7B backbone's per-question latency
+budget.
+
+Note on the attempt history: an earlier version passed only the failure
+description and not the SQL, which made round 2's prompt identical to round
+1's but for one sentence -- and with greedy decoding that reproduces the
+same query. That is the mechanical cause of the 0% retry conversion rate
+measured in Phase 4, so both the attempt SQL and a non-zero retry
+temperature are load-bearing here, not stylistic.
 """
 
 from __future__ import annotations
@@ -84,7 +92,7 @@ def self_consistent_sql(
     messages: list[dict],
     n_samples: int,
     temperature: float,
-) -> tuple[str, int, str]:
+) -> tuple[str, int, str, list[str]]:
     """Draws n independent samples and returns the SQL whose executed result
     the most samples agree on.
 
@@ -103,6 +111,7 @@ def self_consistent_sql(
     """
     counts: Counter = Counter()
     by_signature: dict[tuple, str] = {}
+    candidates: list[str] = []
     calls = 0
     for i in range(n_samples):
         parsed, c = call_json(client, messages, temperature=temperature if i else 0.0)
@@ -111,6 +120,8 @@ def self_consistent_sql(
         if not sql:
             continue
         sql, _ = fix_misquoted_identifiers(sql, schema)
+        if sql not in candidates:
+            candidates.append(sql)
         result = executor.execute(sql, db_id=schema.db_id)
         if not result.success:
             continue
@@ -119,9 +130,9 @@ def self_consistent_sql(
         by_signature.setdefault(signature, sql)
 
     if not counts:
-        return "", calls, "no_executable_candidate"
+        return "", calls, "no_executable_candidate", candidates
     signature, votes = counts.most_common(1)[0]
-    return by_signature[signature], calls, f"vote:{votes}/{n_samples}"
+    return by_signature[signature], calls, f"vote:{votes}/{n_samples}", candidates
 
 
 def run_writer(
@@ -135,9 +146,25 @@ def run_writer(
     max_rounds: int = 3,
     self_consistency_n: int = 1,
     self_consistency_temperature: float = 0.6,
+    retry_temperature: float = 0.3,
+    exhausted_fallback: str = "first",
+    use_confirm: bool = False,
 ) -> WriterResult:
     """self_consistency_n > 1 replaces the sequential refine loop with n
-    independent samples voted on by executed result (see self_consistent_sql)."""
+    independent samples voted on by executed result (see self_consistent_sql).
+
+    retry_temperature applies to rounds after the first. Round 1 stays greedy;
+    once an attempt has been rejected, greedy decoding on a barely-changed
+    prompt is what produced the loop's 0% retry conversion, so later rounds are
+    sampled to give the model room to leave a wrong basin.
+
+    exhausted_fallback picks which executable candidate is returned when all
+    rounds are used up: "first" (the earliest query that ran cleanly) or "last".
+    It was effectively "last" before. "first" is the better prior because 8 of 9
+    correct answers on the stratified 44 confirmed on round 1, so a CONFIRM
+    false-rejection of a correct round-1 query was unrecoverable -- a later,
+    worse-but-executable query silently replaced it. Kept as a parameter because
+    which is better is an empirical question worth A/B-ing, not a certainty."""
     stage_trace: list[str] = []
     total_calls = 0
 
@@ -155,7 +182,7 @@ def run_writer(
         messages = prompts.sql_generation_prompt(
             question, evidence, final_schema, guidance_tips, exploration_summary, None, value_docs
         )
-        sql, calls, note = self_consistent_sql(
+        sql, calls, note, candidates = self_consistent_sql(
             client, executor, schema, messages, self_consistency_n, self_consistency_temperature
         )
         total_calls += calls
@@ -163,17 +190,23 @@ def run_writer(
         return WriterResult(
             sql=sql, confirmed=bool(sql), num_llm_calls=total_calls,
             num_exploration_rounds=1, stage_trace=stage_trace,
+            candidate_sqls=candidates,
         )
 
-    feedback: str | None = None
+    # (sql, why_it_was_rejected) for every round already tried, fed forward in
+    # full so the model can see -- and be told not to repeat -- its own work.
+    attempts: list[tuple[str, str]] = []
+    candidates: list[str] = []
     last_sql = ""
-    best_executed_sql = ""
-    best_executed_round = 0
+    executed_sqls: list[tuple[int, str]] = []  # (round, sql) that ran cleanly
     for round_num in range(1, max_rounds + 1):
         messages = prompts.sql_generation_prompt(
-            question, evidence, final_schema, guidance_tips, exploration_summary, feedback, value_docs
+            question, evidence, final_schema, guidance_tips, exploration_summary,
+            attempts or None, value_docs,
         )
-        parsed, calls = call_json(client, messages)
+        parsed, calls = call_json(
+            client, messages, temperature=0.0 if round_num == 1 else retry_temperature
+        )
         total_calls += calls
         sql = _extract_sql(parsed, fallback=last_sql)
         if not sql:
@@ -184,21 +217,43 @@ def run_writer(
         if fixed_columns:
             stage_trace.append(f"round{round_num}:auto_fixed_quoting:{fixed_columns}")
         last_sql = sql
+        if sql not in candidates:
+            candidates.append(sql)
+
+        # a retry that reproduces an already-rejected query has learned nothing;
+        # logged so the fix above can be measured rather than assumed effective
+        if any(sql == prior_sql for prior_sql, _ in attempts):
+            stage_trace.append(f"round{round_num}:repeated_prior_sql")
 
         hallucination_hint = build_repair_hint(sql, schema, embedding_index, final_schema)
         if hallucination_hint:
-            feedback = hallucination_hint
+            attempts.append((sql, hallucination_hint))
             stage_trace.append(f"round{round_num}:hallucination_detected")
             continue
 
         result = executor.execute(sql, db_id=schema.db_id)
         if not result.success:
-            feedback = f"Execution error: {result.error}"
+            attempts.append((sql, f"It failed to execute: {result.error}"))
             stage_trace.append(f"round{round_num}:execution_error")
             continue
 
-        best_executed_sql = sql
-        best_executed_round = round_num
+        executed_sqls.append((round_num, sql))
+
+        # Default: accept the first cleanly-executing query and skip CONFIRM.
+        # Measured on the stratified 44 -- with and without CONFIRM scored the
+        # *identical set* of 14 questions, so it changed no outcome at all while
+        # costing 21% more LLM calls (9.50 -> 7.55) and 38% more latency. It
+        # rejected 39 times against 20 confirmations, including rejecting one
+        # correct answer three rounds running. Kept behind a flag rather than
+        # deleted so the APEX-SQL stage can be re-enabled against a trained
+        # writer in Phase 6, where its calibration may differ.
+        if not use_confirm:
+            stage_trace.append(f"round{round_num}:accepted_without_confirm")
+            return WriterResult(
+                sql=sql, confirmed=True, num_llm_calls=total_calls,
+                num_exploration_rounds=round_num, stage_trace=stage_trace,
+                candidate_sqls=candidates,
+            )
 
         confirm_messages = prompts.confirm_prompt(
             question, evidence, sql, result.columns, result.rows[:CONFIRM_SAMPLE_ROWS]
@@ -213,21 +268,25 @@ def run_writer(
             return WriterResult(
                 sql=sql, confirmed=True, num_llm_calls=total_calls,
                 num_exploration_rounds=round_num, stage_trace=stage_trace,
+                candidate_sqls=candidates,
             )
 
-        feedback = issue or "Result did not answer the question as asked."
+        attempts.append((sql, issue or "It ran, but the result did not answer the question as asked."))
         stage_trace.append(f"round{round_num}:confirm_rejected")
 
-    # exhausted retries -- best-effort return of the last query that actually
-    # executed, rather than literally the final round's SQL: a later round
-    # can regress (e.g. re-hallucinate a column a prior round had already
-    # fixed) after an earlier round already produced something that ran
-    # cleanly, and blindly trusting "last" discards that better candidate.
+    # Exhausted retries. Every candidate here ran cleanly and was rejected by
+    # CONFIRM, so the choice is which uncalibrated rejection to disbelieve; see
+    # the exhausted_fallback docstring for why "first" is the default.
     stage_trace.append("max_rounds_exhausted")
-    final_sql = best_executed_sql or last_sql
-    if best_executed_sql and best_executed_sql != last_sql:
-        stage_trace.append(f"reverted_to_round{best_executed_round}_last_executable")
+    if executed_sqls:
+        chosen_round, final_sql = executed_sqls[0] if exhausted_fallback == "first" else executed_sqls[-1]
+        if final_sql != last_sql:
+            stage_trace.append(f"fallback_{exhausted_fallback}_executable:round{chosen_round}")
+    else:
+        final_sql = last_sql
+        stage_trace.append("fallback_no_executable_candidate")
     return WriterResult(
         sql=final_sql, confirmed=False, num_llm_calls=total_calls,
         num_exploration_rounds=max_rounds, stage_trace=stage_trace,
+        candidate_sqls=candidates,
     )

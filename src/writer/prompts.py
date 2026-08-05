@@ -64,18 +64,46 @@ Respond as JSON: {{"queries": ["SELECT ...", "SELECT ..."]}}"""
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
+def format_previous_attempts(attempts: list[tuple[str, str]]) -> str:
+    """Renders every rejected attempt *with its SQL*, not just the complaint.
+
+    The refine loop previously passed only the failure description, so round 2's
+    prompt was byte-identical to round 1's plus one sentence -- and since
+    generation is greedy (call_json temperature=0.0), a near-identical prompt
+    reproduces a near-identical query. That is the mechanical reason the retry
+    path converted at 0% on the stratified 44; the model was being asked to fix
+    a query it was never shown. Listing the attempts also lets the prompt state
+    the one constraint that makes a retry a retry: do not re-emit these.
+    """
+    blocks = []
+    for i, (sql, problem) in enumerate(attempts, start=1):
+        blocks.append(f"Attempt {i}:\n  SQL: {sql}\n  Problem: {problem}")
+    return "\n".join(blocks)
+
+
 def sql_generation_prompt(
     question: str,
     evidence: str | None,
     final_schema: dict[str, list[str]],
     guidance_tips: list[str],
     exploration_summary: str,
-    feedback: str | None,
+    previous_attempts: list[tuple[str, str]] | None = None,
     value_docs: dict[tuple[str, str], str] | None = None,
 ) -> list[dict]:
+    """previous_attempts is an ordered list of (sql, why_it_failed) for every
+    round already rejected -- see format_previous_attempts."""
     evidence_line = f"\nHint/evidence: {evidence}" if evidence else ""
     tips_text = "\n".join(f"- {t}" for t in guidance_tips)
-    feedback_block = f"\n\nYour previous attempt had a problem: {feedback}\nFix it in this attempt." if feedback else ""
+    feedback_block = (
+        "\n\nYou have already tried the following queries and each was rejected:\n"
+        f"{format_previous_attempts(previous_attempts)}\n\n"
+        "Do not repeat any of those queries or a trivial variant of one. Diagnose "
+        "why the approach itself was wrong -- a different join path, a different "
+        "aggregation, a different filter column, or a different interpretation of "
+        "the question -- and write a materially different query."
+        if previous_attempts
+        else ""
+    )
 
     user = f"""Question: {question}{evidence_line}
 
