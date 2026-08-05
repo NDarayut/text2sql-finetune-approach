@@ -451,9 +451,57 @@ Measured offline over stored candidates: **+2 questions correct, 0 previously-co
 
 ## Phase 6 — Comparative evaluation
 
-(not started)
+### CSC-SQL and the harness-validation gap
 
-Planned comparison matrix once runnable:
+CSC-SQL (arXiv:2505.13271) matters here for one reason: **its base model is ours**, Qwen2.5-Coder-7B-Instruct, served through vLLM. Its numbers are therefore directly comparable rather than analogically comparable.
+
+Their *untrained* 7B, with no schema-linking pipeline, on full BIRD dev:
+
+| n | SC | CSC |
+|---|---|---|
+| 4 | 58.34 | 59.63 |
+| 8 | 62.18 | 64.28 |
+| 64 | 64.45 | 68.70 |
+
+We score **40.9%** on the stratified 88 with the same weights plus an SFT adapter, a five-stage schema linker and a deterministic repair layer. A ~21-point gap on identical weights is not a model problem.
+
+**The real finding is that we cannot interpret our own number.** This project has never validated its harness against a published result, so "40.9%" has no absolute meaning — we do not know whether our stratified 88 is representative of BIRD dev, or whether our scorer agrees with theirs. Replicating a published configuration is the missing control, and it should have been run before any of Phases 3–5.
+
+### Why CSC's correction step is not our REFINE
+
+Worth recording, because the distinction is the design principle in action:
+
+- **Our REFINE** asks *"here is your wrong SQL, fix it"* — the input is the model's opinion of its own output. Measured 0% conversion, three separate times.
+- **CSC merge-revision** hands over two SQLs from two different vote groups **with each one's execution result**, and asks which is right. The input is external, deterministic evidence. It is a discrimination task, not self-assessment.
+
+So CSC is not ruled out by our REFINE result. It is gated on something else: the paper's own Limitations section notes CSC needs sampling diversity, and Phase 4 rejected that at n=3 / T=0.6 — under-powered, given their Figure 3 shows diversity is strongly temperature-dependent (pass@64 moves ~10 points from T=0.2 to T=0.8) and they sample at 0.8.
+
+### What our prompt format was discarding
+
+`introspect()` already collects dtype, primary keys, foreign keys, column descriptions and sample values. `prompts.format_schema` renders `- schools(CDSCode, District, ...)` and **throws all of it away**, keeping only names and BIRD value descriptions. Our generation call additionally forces `response_format={"sql": ...}`, which suppresses chain-of-thought entirely.
+
+In a single-question test of the DDL format, the model's reasoning read: *"Since the `frpm` table has a foreign key `CDSCode` that references the primary key `CDSCode` in the `schools` table, we can join these two tables."* It took the join path straight off the `FOREIGN KEY` line — the information our deterministic PK/FK injection exists to supply. **Hypothesis worth testing, not yet a conclusion: some of our machinery may exist to solve problems our own prompt format created.**
+
+### The 2x2 attribution ablation
+
+Our 40.9% differs from the paper in four ways at once — schema format, output format, pipeline, adapter — so a single all-changed replication arm cannot attribute the gap. All arms hold pipeline=none, model=`writer-base`, full schema, greedy:
+
+| Arm | Schema | Output | Isolates | EX (n=88) |
+|---|---|---|---|---|
+| A | bullet list | JSON | our format, no pipeline — **the missing control** | |
+| B | DDL | JSON | schema format alone | |
+| C | bullet list | `<think>` | reasoning alone | |
+| D | DDL | `<think>` | the paper's config | |
+
+Arm A vs. our 40.9% measures what the entire pipeline is worth. Arm D vs. A measures what the paper's format is worth.
+
+Reading guide fixed before the run: **D ≫ A** → rebuild the writer around DDL + reasoning and retrain the adapter (it was trained on a format we would be dropping). **A ≈ 40.9%** → the pipeline adds nothing regardless of format. **All ≈ 41%** → the format is not the gap; suspect our slice or AWQ quantization, and test against a random BIRD-dev slice next.
+
+### A latent crash found on the way
+
+`_result_signature` sorted result rows to build a multiset key, which raises `TypeError: '<' not supported between instances of 'str' and 'NoneType'` the moment a column mixes NULL with text — any LEFT JOIN, any sparse column. It never fired in the 42-question self-consistency run by luck. Set equality is the multiset equality actually intended and never compares two rows.
+
+### Planned comparison matrix
 
 | Writer | Orchestrator | BIRD-dev EX | Spider 1.0-dev EX | Spider 2.0-Snow EX | Avg latency |
 |---|---|---|---|---|---|
