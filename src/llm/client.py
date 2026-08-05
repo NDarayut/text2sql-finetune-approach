@@ -22,6 +22,13 @@ import requests
 class LLMResponse:
     text: str
     num_calls: int = 1  # always 1 for a single .chat() call; pipeline stages sum this across calls
+    # All n sampled completions when chat(n=...) asked for more than one.
+    # texts[0] is always `text`, so single-sample callers are unaffected.
+    texts: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.texts:
+            self.texts = [self.text]
 
 
 class LLMClient:
@@ -33,6 +40,7 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         json_mode: bool = False,
+        n: int = 1,
     ) -> LLMResponse:
         raise NotImplementedError
 
@@ -53,6 +61,7 @@ class VLLMClient(LLMClient):
         temperature: float = 0.0,
         max_tokens: int = 1024,
         json_mode: bool = False,
+        n: int = 1,
     ) -> LLMResponse:
         payload = {
             "model": self.model,
@@ -60,6 +69,12 @@ class VLLMClient(LLMClient):
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        # vLLM samples n sequences from one shared prefill, so n=8 in a single
+        # request is far cheaper than 8 requests -- the schema-heavy prompt is
+        # encoded once. This is what makes an n=8 parallel-sampling measurement
+        # affordable on one GPU.
+        if n > 1:
+            payload["n"] = n
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
@@ -71,8 +86,8 @@ class VLLMClient(LLMClient):
         )
         resp.raise_for_status()
         data = resp.json()
-        text = data["choices"][0]["message"]["content"]
-        return LLMResponse(text=text, num_calls=1)
+        texts = [choice["message"]["content"] for choice in data["choices"]]
+        return LLMResponse(text=texts[0], num_calls=1, texts=texts)
 
 
 def call_json(
