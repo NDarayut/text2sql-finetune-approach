@@ -1,18 +1,18 @@
 """Unified backbone client interface, backed by a vLLM OpenAI-compatible
-server (`vllm serve ...`, see scripts/serve_orchestrator.sh).
+server (`vllm serve ...`, see scripts/serve_writer.sh).
 
 Kept as a thin `requests`-based client rather than pulling in the `openai`
 SDK: the orchestrator/writer only ever need chat-completion-in,
 text/JSON-out, and this keeps the dependency surface unchanged from Phase 0-2.
 
-Both the orchestrator (Qwen2.5-7B-Instruct) and writer (Qwen2.5-Coder-7B-
-Instruct) backbones are served this way, on separate GPUs/ports, so the same
-client class works for either role -- only base_url/model differ.
+One replica per GPU is served this way; `VLLMPool` fans requests across them.
 """
 
 from __future__ import annotations
 
 import json
+import itertools
+import threading
 from dataclasses import dataclass, field
 
 import requests
@@ -88,6 +88,41 @@ class VLLMClient(LLMClient):
         data = resp.json()
         texts = [choice["message"]["content"] for choice in data["choices"]]
         return LLMResponse(text=texts[0], num_calls=1, texts=texts)
+
+
+class VLLMPool(LLMClient):
+    """Round-robins chat calls across several vLLM replicas.
+
+    One replica per GPU beats tensor-parallelism here: this workload is
+    throughput-bound (1,534 independent questions), not latency-bound, and
+    tensor-parallel splitting a 7B across two cards adds cross-GPU traffic to
+    make a single request faster -- which is not the thing we are short of.
+
+    Thread-safe: `chat` is called from many worker threads at once, and
+    `itertools.cycle` is not atomic, so the rotation is taken under a lock. The
+    HTTP call itself happens outside the lock, otherwise the pool would
+    serialise exactly what it exists to parallelise.
+    """
+
+    def __init__(self, base_urls: list[str], model: str, timeout_seconds: float = 600.0):
+        if not base_urls:
+            raise ValueError("VLLMPool needs at least one base_url")
+        self.clients = [
+            VLLMClient(base_url=u, model=model, timeout_seconds=timeout_seconds)
+            for u in base_urls
+        ]
+        self._cycle = itertools.cycle(self.clients)
+        self._lock = threading.Lock()
+
+    def _next(self) -> "VLLMClient":
+        with self._lock:
+            return next(self._cycle)
+
+    def chat(self, messages, temperature=0.0, max_tokens=1024, json_mode=False, n=1):
+        return self._next().chat(
+            messages, temperature=temperature, max_tokens=max_tokens,
+            json_mode=json_mode, n=n,
+        )
 
 
 def call_json(

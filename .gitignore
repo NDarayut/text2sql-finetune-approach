@@ -39,3 +39,4 @@ secrets.yaml
 # training artifacts (adapters/merged weights are large and reproducible)
 out/
 data/sft/
+data/cache/

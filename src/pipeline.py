@@ -69,14 +69,23 @@ def make_predict_fn(
     n_revise: int = DEFAULT_N_REVISE,
     top_k_groups: int = DEFAULT_TOP_K_GROUPS,
     temperature: float = DEFAULT_TEMPERATURE,
+    schema_cache: dict[str, DatabaseSchema] | None = None,
+    ddl_cache: DDLSchemaCache | None = None,
 ):
     """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
     embedding_index is only consulted when a schema exceeds token_budget; on
     BIRD it is never used and may be None. retrieval_top_k likewise only applies
     to the narrowing path.
+
+    schema_cache and ddl_cache may be supplied pre-warmed and shared across
+    threads. Warming them up front matters for two reasons: the first question
+    of a new database otherwise pays the whole distinct-value scan while the GPU
+    sits idle (~minutes on financial.trans, which has ~1M rows), and a cache
+    populated lazily from several worker threads at once is a data race. Once
+    warm, both are read-only and safe to share.
     """
-    schema_cache: dict[str, DatabaseSchema] = {}
+    schema_cache = {} if schema_cache is None else schema_cache
     # One DDL rendering per database rather than per question; built lazily
     # because the executor only arrives with the first question.
     ddl_caches: dict[int, DDLSchemaCache] = {}
@@ -86,7 +95,9 @@ def make_predict_fn(
             schema_cache[question.db_id] = introspect(executor, question.db_id)
         schema = schema_cache[question.db_id]
 
-        cache = ddl_caches.setdefault(id(executor), DDLSchemaCache(executor, sample_values))
+        cache = ddl_cache or ddl_caches.setdefault(
+            id(executor), DDLSchemaCache(executor, sample_values)
+        )
         result = run_ddl_writer(
             client=writer_client,
             executor=executor,

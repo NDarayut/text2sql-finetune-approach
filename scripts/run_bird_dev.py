@@ -13,25 +13,35 @@ question 1,200 would be worse than the measurement is worth. Predictions are
 appended as they complete and already-answered qids are skipped on restart, so
 re-invoking the same --run-name continues where it stopped.
 
-The writer must be serving first:
-    scripts/serve_writer.sh         # GPU 1, port 8000
+Serve one replica per GPU first, then point the runner at both:
+    scripts/serve_writer.sh          # GPU 1, port 8000
+    scripts/serve_writer_gpu0.sh     # GPU 0, port 8001
 
-Cost: one request per question. Estimated ~6-9 hours for full dev, extrapolated
-from short-call latencies on the stratified 88 -- the DDL path's own
-per-question latency has never been recorded. Run --limit 50 first and read the
-printed rate before committing to the full run.
+Questions are independent, so they run concurrently across --workers threads and
+are fanned across the replicas. Sequential execution left the GPU idle through
+every schema scan, SQL execution and scoring pass -- measured at 0% utilisation
+for stretches -- because one question cannot generate and execute at once.
+
+**Resumable.** Predictions append as they complete and finished qids are skipped
+on restart, so re-invoking the same --run-name continues where it stopped, even
+after a kill -9 or a reboot. Stop it whenever; pick it up tomorrow.
 
 Example:
-    uv run python scripts/run_bird_dev.py --writer-model writer-base --run-name devfull
+    uv run python scripts/run_bird_dev.py --writer-model writer-base \
+        --run-name devfull --workers 8
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import pickle
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -42,10 +52,13 @@ from eval.runner import RESULTS_ROOT  # noqa: E402
 from scripts.run_stratified import COLLECTION, DATA_DIR, INDEX_DIR, SQLITE_ROOT  # noqa: E402
 from src.execution.schema_introspection import introspect  # noqa: E402
 from src.execution.sqlite_adapter import SQLiteExecutor  # noqa: E402
-from src.llm.client import VLLMClient  # noqa: E402
+from src.llm.client import VLLMPool  # noqa: E402
 from src.pipeline import make_predict_fn  # noqa: E402
 from src.schema_index.embedding_index import SchemaEmbeddingIndex  # noqa: E402
+from src.writer.ddl_writer import DDLSchemaCache  # noqa: E402
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET  # noqa: E402
+
+WARM_CACHE = Path("data/cache")
 
 
 def load_done(path: Path) -> dict[str, dict]:
@@ -110,7 +123,11 @@ def main() -> None:
     parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET)
     parser.add_argument("--writer-model", default="writer",
                         help="'writer' = SFT adapter, 'writer-base' = raw instruct weights")
-    parser.add_argument("--writer-url", default="http://localhost:8000")
+    parser.add_argument("--writer-urls", default="http://localhost:8000",
+                        help="comma-separated vLLM replicas, one per GPU")
+    parser.add_argument("--workers", type=int, default=8,
+                        help="questions in flight at once; keeps the GPUs fed while "
+                             "other questions execute SQL and score")
     parser.add_argument("--no-resume", action="store_true", help="discard prior predictions")
     args = parser.parse_args()
 
@@ -133,34 +150,72 @@ def main() -> None:
 
     executor = SQLiteExecutor(SQLITE_ROOT)
     # Indexing every dev database is only needed when a schema can overflow the
-    # budget; on BIRD nothing does, but building it
-    # keeps the retrieval fallback available rather than silently absent.
+    # budget; on BIRD nothing does, but building it keeps the retrieval fallback
+    # available rather than silently absent.
     index = SchemaEmbeddingIndex(persist_dir=INDEX_DIR, collection_name=COLLECTION)
+    schema_cache = {}
     for db_id in db_ids:
-        index.index_schema(introspect(executor, db_id))
-    print(f"indexed {len(db_ids)} databases\n")
+        schema_cache[db_id] = introspect(executor, db_id)
+        index.index_schema(schema_cache[db_id])
+    print(f"indexed {len(db_ids)} databases")
+
+    # --- warm the distinct-value scans before any worker starts ---------------
+    # These are the expensive part of a new database (financial.trans has ~1M
+    # rows) and they used to be paid lazily, mid-run, by whichever question
+    # happened to touch a database first -- with every GPU idle for the
+    # duration. Cached to disk so a resumed run pays nothing at all.
+    WARM_CACHE.mkdir(parents=True, exist_ok=True)
+    ddl_cache = DDLSchemaCache(executor, sample_values=3)
+    cache_file = WARM_CACHE / f"distinct_values_s{3}.pkl"
+    if cache_file.exists():
+        try:
+            ddl_cache._values.update(pickle.loads(cache_file.read_bytes()))
+        except Exception:
+            pass  # a corrupt cache must never block a run; just rebuild it
+    missing = [d for d in db_ids if d not in ddl_cache._values]
+    if missing:
+        print(f"warming distinct-value scans for {len(missing)} database(s)...", flush=True)
+        for d in missing:
+            t0 = time.time()
+            ddl_cache.warm(schema_cache[d])
+            print(f"  {d:28s} {time.time()-t0:5.1f}s", flush=True)
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_bytes(pickle.dumps(ddl_cache._values))
+        tmp.replace(cache_file)
+    print(f"schema caches warm ({len(ddl_cache._values)} databases)\n", flush=True)
+
+    urls = [u.strip() for u in args.writer_urls.split(",") if u.strip()]
+    client = VLLMPool(urls, model=args.writer_model)
+    print(f"replicas: {', '.join(urls)}   workers: {args.workers}\n", flush=True)
 
     predict_fn = make_predict_fn(
-        writer_client=VLLMClient(base_url=args.writer_url, model=args.writer_model),
+        writer_client=client,
         embedding_index=index,
         token_budget=args.token_budget,
+        schema_cache=schema_cache,   # pre-warmed, read-only, shared
+        ddl_cache=ddl_cache,         # pre-warmed, read-only, shared
     )
 
     status_path = run_dir / "status.json"
+    lock = threading.Lock()
+    started = time.time()
+    counter = {"new": 0}
 
-    def write_progress(n_done: int, elapsed: float, n_new: int, final: bool = False) -> None:
+    def write_progress(final: bool = False) -> dict:
         """Status and a live summary, so the dashboard can show a run in flight
-        rather than only after it ends. Written from scratch each time: a
-        7-hour run is monitored, not just post-mortemed."""
+        rather than only after it ends. Called under `lock`."""
         records = [done[q.qid] for q in questions if q.qid in done]
-        summary = summarize(records, elapsed)
+        summary = summarize(records, time.time() - started)
         summary["writer_model"] = args.writer_model
+        summary["workers"] = args.workers
+        summary["replicas"] = urls
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-        rate = n_new / max(1e-9, elapsed / 60)
-        remaining = (len(questions) - n_done) / max(1e-9, rate)
+        elapsed = time.time() - started
+        rate = counter["new"] / max(1e-9, elapsed / 60)
+        remaining = (len(questions) - len(done)) / max(1e-9, rate)
         status_path.write_text(json.dumps({
             "status": "complete" if final else "running",
-            "n_done": n_done, "n_total": len(questions),
+            "n_done": len(done), "n_total": len(questions),
             "execution_accuracy": summary["execution_accuracy"],
             "questions_per_minute": round(rate, 2),
             "eta_minutes": None if final else round(remaining, 1),
@@ -168,40 +223,46 @@ def main() -> None:
         return summary
 
     # Visible in the dashboard from the moment it starts, not from question 25.
-    status_path.write_text(json.dumps({
-        "status": "running", "n_done": len(done), "n_total": len(questions),
-        "execution_accuracy": 0.0, "questions_per_minute": None, "eta_minutes": None,
-    }, indent=2))
+    with lock:
+        write_progress()
 
-    started = time.time()
-    n_new = 0
-    for i, q in enumerate(questions, 1):
-        if q.qid in done:
-            continue
+    todo = [q for q in questions if q.qid not in done]
+    print(f"{len(todo)} questions to do\n", flush=True)
 
+    # Each worker needs its own SQLite handles: sqlite3 connections belong to the
+    # thread that opened them, and SQLiteExecutor caches one per db_id.
+    local = threading.local()
+
+    def worker_executor() -> SQLiteExecutor:
+        if not hasattr(local, "ex"):
+            local.ex = SQLiteExecutor(SQLITE_ROOT)
+        return local.ex
+
+    def process(q) -> dict:
+        ex = worker_executor()
         t0 = time.time()
         try:
-            predicted_sql, n_calls, n_rounds, trace, *extra = predict_fn(q, executor)
+            predicted_sql, n_calls, n_rounds, trace, *extra = predict_fn(q, ex)
             error = None
-        except Exception as exc:  # one bad question must not end a 7-hour run
+        except Exception as exc:  # one bad question must not end a long run
             predicted_sql, n_calls, n_rounds, trace, extra = "", 0, 0, [f"error:{exc}"], []
             error = str(exc)
         latency = time.time() - t0
 
         candidates = extra[0] if extra else []
-        gold_result = executor.execute(q.gold_sql, db_id=q.db_id)
-        pred_result = executor.execute(predicted_sql, db_id=q.db_id) if predicted_sql else None
+        gold_result = ex.execute(q.gold_sql, db_id=q.db_id)
+        pred_result = ex.execute(predicted_sql, db_id=q.db_id) if predicted_sql else None
         ex_correct = bool(pred_result and score("bird", pred_result, gold_result))
 
         oracle_correct, oracle_rank = ex_correct, (1 if ex_correct else None)
         if not ex_correct:
             for rank, sql in enumerate(candidates, 1):
-                r = executor.execute(sql, db_id=q.db_id)
+                r = ex.execute(sql, db_id=q.db_id)
                 if r.success and score("bird", r, gold_result):
                     oracle_correct, oracle_rank = True, rank
                     break
 
-        record = {
+        return {
             "qid": q.qid, "db_id": q.db_id, "difficulty": q.difficulty,
             "question": q.question, "gold_sql": q.gold_sql,
             "predicted_sql": predicted_sql,
@@ -213,21 +274,31 @@ def main() -> None:
             "latency_seconds": latency, "stage_trace": trace,
             "candidate_sqls": candidates,
         }
-        with records_path.open("a") as fh:
-            fh.write(json.dumps(record) + "\n")
-        done[q.qid] = record
-        n_new += 1
 
-        if n_new % 5 == 0 or i == len(questions):
-            elapsed = time.time() - started
-            summary = write_progress(len(done), elapsed, n_new)
-            rate = n_new / max(1e-9, elapsed / 60)
-            remaining = (len(questions) - len(done)) / max(1e-9, rate)
-            print(f"[{len(done):4d}/{len(questions)}] "
-                  f"EX={summary['execution_accuracy']:.1%}  "
-                  f"{rate:.1f} q/min  ETA {remaining/60:.1f}h", flush=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(process, q): q for q in todo}
+        for fut in as_completed(futures):
+            record = fut.result()
+            # One writer at a time, flushed and fsynced: the checkpoint is the
+            # only thing standing between a kill -9 and losing hours of work.
+            with lock:
+                with records_path.open("a") as fh:
+                    fh.write(json.dumps(record) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                done[record["qid"]] = record
+                counter["new"] += 1
+                if counter["new"] % 5 == 0 or len(done) == len(questions):
+                    summary = write_progress()
+                    elapsed = time.time() - started
+                    rate = counter["new"] / max(1e-9, elapsed / 60)
+                    remaining = (len(questions) - len(done)) / max(1e-9, rate)
+                    print(f"[{len(done):4d}/{len(questions)}] "
+                          f"EX={summary['execution_accuracy']:.1%}  "
+                          f"{rate:.1f} q/min  ETA {remaining/60:.1f}h", flush=True)
 
-    summary = write_progress(len(done), time.time() - started, n_new, final=True)
+    with lock:
+        summary = write_progress(final=True)
 
     print(f"\n=== {run_dir.name} ===")
     print(f"EX:                {summary['execution_accuracy']:.2%} "

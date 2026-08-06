@@ -89,6 +89,11 @@ class DDLSchemaCache:
         self.sample_values = sample_values
         self._values: dict[str, dict] = {}
 
+    def warm(self, schema: DatabaseSchema) -> None:
+        """Populate this database's values now, so no worker thread pays the
+        scan mid-run and no two threads populate it concurrently."""
+        self.distinct_values(schema)
+
     def distinct_values(self, schema: DatabaseSchema) -> dict:
         if schema.db_id not in self._values:
             self._values[schema.db_id] = collect_distinct_values(
