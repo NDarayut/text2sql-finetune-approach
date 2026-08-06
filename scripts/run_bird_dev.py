@@ -73,6 +73,8 @@ def summarize(records: list[dict], elapsed: float) -> dict:
         by_db[r["db_id"]].append(r)
 
     return {
+        "benchmark": "bird",
+        "split": "dev",
         "n_questions": total,
         "n_correct": sum(r["ex_correct"] for r in records),
         "execution_accuracy": sum(r["ex_correct"] for r in records) / max(1, total),
@@ -144,6 +146,33 @@ def main() -> None:
         token_budget=args.token_budget,
     )
 
+    status_path = run_dir / "status.json"
+
+    def write_progress(n_done: int, elapsed: float, n_new: int, final: bool = False) -> None:
+        """Status and a live summary, so the dashboard can show a run in flight
+        rather than only after it ends. Written from scratch each time: a
+        7-hour run is monitored, not just post-mortemed."""
+        records = [done[q.qid] for q in questions if q.qid in done]
+        summary = summarize(records, elapsed)
+        summary["writer_model"] = args.writer_model
+        (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+        rate = n_new / max(1e-9, elapsed / 60)
+        remaining = (len(questions) - n_done) / max(1e-9, rate)
+        status_path.write_text(json.dumps({
+            "status": "complete" if final else "running",
+            "n_done": n_done, "n_total": len(questions),
+            "execution_accuracy": summary["execution_accuracy"],
+            "questions_per_minute": round(rate, 2),
+            "eta_minutes": None if final else round(remaining, 1),
+        }, indent=2))
+        return summary
+
+    # Visible in the dashboard from the moment it starts, not from question 25.
+    status_path.write_text(json.dumps({
+        "status": "running", "n_done": len(done), "n_total": len(questions),
+        "execution_accuracy": 0.0, "questions_per_minute": None, "eta_minutes": None,
+    }, indent=2))
+
     started = time.time()
     n_new = 0
     for i, q in enumerate(questions, 1):
@@ -189,24 +218,16 @@ def main() -> None:
         done[q.qid] = record
         n_new += 1
 
-        if n_new % 25 == 0 or i == len(questions):
-            so_far = list(done.values())
-            acc = sum(r["ex_correct"] for r in so_far) / len(so_far)
-            rate = n_new / max(1e-9, (time.time() - started) / 60)
+        if n_new % 5 == 0 or i == len(questions):
+            elapsed = time.time() - started
+            summary = write_progress(len(done), elapsed, n_new)
+            rate = n_new / max(1e-9, elapsed / 60)
             remaining = (len(questions) - len(done)) / max(1e-9, rate)
-            (run_dir / "status.json").write_text(json.dumps({
-                "status": "running", "n_done": len(done), "n_total": len(questions),
-                "execution_accuracy": acc, "eta_minutes": round(remaining, 1),
-            }, indent=2))
-            print(f"[{len(done):4d}/{len(questions)}] EX={acc:.1%}  "
+            print(f"[{len(done):4d}/{len(questions)}] "
+                  f"EX={summary['execution_accuracy']:.1%}  "
                   f"{rate:.1f} q/min  ETA {remaining/60:.1f}h", flush=True)
 
-    records = [done[q.qid] for q in questions if q.qid in done]
-    summary = summarize(records, time.time() - started)
-    summary["writer_model"] = args.writer_model
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-    (run_dir / "status.json").write_text(json.dumps(
-        {"status": "complete", "n_done": len(records), "n_total": len(questions)}, indent=2))
+    summary = write_progress(len(done), time.time() - started, n_new, final=True)
 
     print(f"\n=== {run_dir.name} ===")
     print(f"EX:                {summary['execution_accuracy']:.2%} "
@@ -226,6 +247,7 @@ def main() -> None:
     print("  CSC-SQL CSC@8 64.28%   (+GRPO 66.96%)")
     print("  ours, stratified-88    40.9%  (this run says whether that slice was hard)")
 
+    records = [done[q.qid] for q in questions if q.qid in done]
     trace_counts = Counter(t.split(":")[0] for r in records for t in (r.get("stage_trace") or []))
     print("\nTrace tags:")
     for tag, n in trace_counts.most_common(12):
