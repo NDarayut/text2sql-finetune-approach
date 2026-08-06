@@ -278,6 +278,7 @@ def run_ddl_writer(
     top_k_groups: int = DEFAULT_TOP_K_GROUPS,
     temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    reviser_client: LLMClient | None = None,
 ) -> WriterResult:
     """DDL in, repaired SQL out, via CSC-SQL's corrective self-consistency.
 
@@ -297,7 +298,14 @@ def run_ddl_writer(
     n_generate=1 degenerates to a single greedy call: one sample, one group, the
     unanimous branch returns it, and revision never runs. That is the
     pre-CSC system, reachable by a constant rather than by a mode.
+
+    reviser_client, when given, serves the merge-revision call from a separate
+    model. The two roles are different jobs -- writing SQL from a schema versus
+    choosing between two executed answers -- and CSC-SQL trains them separately,
+    pairing a 7B generator with a 3B reviser. Defaults to `client`, so a single
+    served model remains the ordinary case.
     """
+    reviser = reviser_client or client
     cache = ddl_cache or DDLSchemaCache(executor)
     stage_trace: list[str] = []
     calls = 0
@@ -315,8 +323,8 @@ def run_ddl_writer(
     schema_text = cache.render(schema, final_schema)
     repair_scope = _effective_schema(schema, final_schema)
 
-    def generate(messages: list[dict], n: int) -> list[str]:
-        response = client.chat(
+    def generate(messages: list[dict], n: int, model: LLMClient | None = None) -> list[str]:
+        response = (model or client).chat(
             messages,
             # a single sample has nothing to be diverse against, so take the
             # mode of the distribution rather than a draw from it
@@ -369,7 +377,8 @@ def run_ddl_writer(
     # Stage 2 -- merge-revise the top-k groups
     top = groups[:top_k_groups]
     revisions = generate(
-        merge_revision_prompt(question, evidence, schema_text, top), n_revise
+        merge_revision_prompt(question, evidence, schema_text, top), n_revise,
+        model=reviser,
     )
     calls += 1
     for sql in revisions:

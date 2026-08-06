@@ -61,6 +61,7 @@ from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET
 
 def make_predict_fn(
     writer_client: LLMClient,
+    reviser_client: LLMClient | None = None,
     embedding_index: SchemaEmbeddingIndex | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     sample_values: int = 3,
@@ -112,6 +113,7 @@ def make_predict_fn(
             n_revise=n_revise,
             top_k_groups=top_k_groups,
             temperature=temperature,
+            reviser_client=reviser_client,
         )
         return (
             result.sql,
