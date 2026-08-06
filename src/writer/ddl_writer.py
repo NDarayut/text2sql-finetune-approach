@@ -41,6 +41,7 @@ from src.llm.client import LLMClient
 from src.repair.hallucination import autofix_hallucinations, fix_misquoted_identifiers
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
 from src.writer.ddl_prompt import (
+    DDL_SYSTEM_PROMPT,
     collect_distinct_values,
     ddl_sql_prompt,
     format_schema_ddl,
@@ -50,6 +51,14 @@ from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, fit_schema_to_budget
 from src.writer.types import WriterResult
 
 DEFAULT_MAX_TOKENS = 1024  # arm D's reasoning measured ~500 tokens
+
+# CSC-SQL's defaults (arXiv:2505.13271): N=8 samples, M=8 revisions, top-2
+# groups (their Table 5 finds 2 beats 1 and 3), temperature 0.8.
+DEFAULT_N_GENERATE = 8
+DEFAULT_N_REVISE = 8
+DEFAULT_TOP_K_GROUPS = 2
+DEFAULT_TEMPERATURE = 0.8
+MERGE_SAMPLE_ROWS = 5
 
 
 def _result_signature(result) -> frozenset:
@@ -164,6 +173,78 @@ def group_by_result(
     return groups, candidates
 
 
+def _format_rows(group: ResultGroup, max_rows: int = MERGE_SAMPLE_ROWS) -> str:
+    """Renders a candidate's execution result for the merge prompt.
+
+    The row count is shown separately from the sample rows because the two
+    candidates in a merge often differ precisely in cardinality -- one aggregates
+    where the other does not -- and truncated samples alone would hide that.
+    """
+    result = group.result
+    columns = ", ".join(result.columns) if getattr(result, "columns", None) else "?"
+    rows = result.rows[:max_rows]
+    body = "\n".join(f"    {row}" for row in rows) or "    (no rows)"
+    more = f"\n    ... ({len(result.rows) - max_rows} more rows)" if len(result.rows) > max_rows else ""
+    return f"  columns: {columns}\n  {len(result.rows)} row(s) returned:\n{body}{more}"
+
+
+def merge_revision_prompt(
+    question: str,
+    evidence: str | None,
+    schema_text: str,
+    groups: list[ResultGroup],
+) -> list[dict]:
+    """CSC-SQL's merge-revision template: both candidates, both result sets, and
+    a request to reason before answering.
+
+    This is the one place the system asks the model to judge its own output, and
+    it is included because the *input* is different from REFINE's. REFINE said
+    "here is your wrong SQL, fix it" -- the model's opinion of its own work,
+    which measured 0% conversion three times. This says "here are two different
+    answers and the rows each actually returned, which one does the question
+    ask for?" -- external, deterministic evidence, and a discrimination task.
+
+    The candidates are labelled by vote count, which is real information -- the
+    model should know which answer sampling favoured -- but the prompt
+    deliberately does not tell it to prefer the leader, since the whole reason
+    this stage exists is that the leader is sometimes wrong.
+    """
+    evidence_line = f"\nHint: {evidence}" if evidence else ""
+    blocks = []
+    for i, group in enumerate(groups, 1):
+        blocks.append(
+            f"Candidate {i} ({group.votes} vote(s)):\n"
+            f"  SQL: {group.sql}\n"
+            f"{_format_rows(group)}"
+        )
+    candidates_text = "\n\n".join(blocks)
+
+    user = f"""Database schema:
+
+{schema_text}
+
+Question: {question}{evidence_line}
+
+Two different SQL queries were written for this question. They return different \
+results, so at most one of them is right:
+
+{candidates_text}
+
+Compare the two candidates against the question and against the rows each one \
+actually returned. Work out which interpretation the question asks for -- check \
+the join path, the filters, the aggregation, and whether the number of rows \
+returned matches what the question wants. Reason inside <think> </think> tags.
+
+Then give the single correct SQLite query inside <answer> </answer> tags. It may \
+be one of the candidates unchanged, or a corrected query if both are wrong.
+
+<think>"""
+    return [
+        {"role": "system", "content": DDL_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
 def _pick_by_vote(
     sqls: list[str], executor: SQLExecutor, db_id: str
 ) -> tuple[str, str, list[str]]:
@@ -187,20 +268,34 @@ def run_ddl_writer(
     embedding_index: SchemaEmbeddingIndex | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     retrieval_top_k: int = 25,
+    n_generate: int = DEFAULT_N_GENERATE,
+    n_revise: int = DEFAULT_N_REVISE,
+    top_k_groups: int = DEFAULT_TOP_K_GROUPS,
+    temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> WriterResult:
-    """One greedy call, DDL in, repaired SQL out.
+    """DDL in, repaired SQL out, via CSC-SQL's corrective self-consistency.
 
-    Greedy rather than sampled-and-voted on purpose: sampling diversity measured
-    near-useless on this backbone (n=3 at T=0.6 scored below single-shot; 23 of
-    42 questions were unanimous 3/3 with only 7 correct -- the errors are
-    systematic, not stochastic). Voting assumes independent random errors, which
-    is the assumption that does not hold here. scripts/experiments/csc_writer.py
-    revisits sampling at T=0.8 with a different selection mechanism; that is an
-    experiment, not the system.
+    Sample N -> group by executed result -> if the groups disagree, hand the top
+    two (both SQLs *with the rows each returned*) to a merge-revision call
+    producing M candidates -> vote. Two vLLM requests at most, not N+M round
+    trips: n sequences share one prefill.
+
+    Grouping is by result, not SQL text -- the same equality BIRD's scorer uses
+    -- so two differently-written queries returning identical rows reinforce
+    each other instead of splitting the vote.
+
+    Repair runs on every sample *before* grouping. Otherwise a query that our
+    deterministic repair would have fixed counts as non-executing, forms no
+    group, and silently loses its vote.
+
+    n_generate=1 degenerates to a single greedy call: one sample, one group, the
+    unanimous branch returns it, and revision never runs. That is the
+    pre-CSC system, reachable by a constant rather than by a mode.
     """
     cache = ddl_cache or DDLSchemaCache(executor)
     stage_trace: list[str] = []
+    calls = 0
 
     final_schema, note = fit_schema_to_budget(
         schema=schema,
@@ -212,38 +307,99 @@ def run_ddl_writer(
         retrieval_top_k=retrieval_top_k,
     )
     stage_trace.append(note)
-
-    ddl = cache.render(schema, final_schema)
-    messages = ddl_sql_prompt(question, evidence, ddl)
+    schema_text = cache.render(schema, final_schema)
     repair_scope = _effective_schema(schema, final_schema)
 
-    response = client.chat(messages, temperature=0.0, max_tokens=max_tokens, n=1)
+    def generate(messages: list[dict], n: int) -> list[str]:
+        response = client.chat(
+            messages,
+            # a single sample has nothing to be diverse against, so take the
+            # mode of the distribution rather than a draw from it
+            temperature=temperature if n > 1 else 0.0,
+            max_tokens=max_tokens,
+            n=n,
+        )
+        out = []
+        for text in response.texts:
+            sql = parse_think_answer(text)
+            if not sql:
+                continue
+            sql, notes = repair_sql(sql, schema, repair_scope)
+            stage_trace.extend(notes)
+            out.append(sql)
+        return out
 
-    repaired: list[str] = []
-    for text in response.texts:
-        sql = parse_think_answer(text)
-        if not sql:
-            continue
-        sql, notes = repair_sql(sql, schema, repair_scope)
-        stage_trace += notes
-        repaired.append(sql)
+    # Stage 1 -- sample and group
+    sampled = generate(ddl_sql_prompt(question, evidence, schema_text), n_generate)
+    calls += 1
+    groups, candidates = group_by_result(sampled, executor, schema.db_id)
+    stage_trace.append(
+        f"csc:sampled{len(sampled)}/{n_generate}:groups{len(groups)}"
+        f":{[g.votes for g in groups]}"
+    )
 
-    if not repaired:
-        stage_trace.append("no_sql_parsed")
+    if not groups:
+        # Nothing executed. Return a real (wrong) query rather than an empty
+        # string, so the harness scores "generated something broken" distinctly
+        # from "generated nothing".
+        stage_trace.append("csc:no_executable_candidate")
         return WriterResult(
-            sql="", confirmed=False, num_llm_calls=1,
-            num_exploration_rounds=1, stage_trace=stage_trace, candidate_sqls=[],
+            sql=candidates[0] if candidates else "", confirmed=False,
+            num_llm_calls=calls, num_exploration_rounds=1,
+            stage_trace=stage_trace, candidate_sqls=candidates,
         )
 
-    sql, candidates = repaired[0], repaired[:1]
-    result = executor.execute(sql, db_id=schema.db_id)
-    stage_trace.append("executed" if result.success else "execution_error")
+    # The paper returns directly when the samples agree -- there is no second
+    # group to merge against, so revision could only introduce error. The rate
+    # at which this fires is also the diversity measurement CSC is gated on, so
+    # the system reports its own applicability.
+    if len(groups) < 2:
+        stage_trace.append("csc:unanimous:skipped_revision")
+        return WriterResult(
+            sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
+            num_exploration_rounds=1, stage_trace=stage_trace,
+            candidate_sqls=candidates,
+        )
 
+    # Stage 2 -- merge-revise the top-k groups
+    top = groups[:top_k_groups]
+    revisions = generate(
+        merge_revision_prompt(question, evidence, schema_text, top), n_revise
+    )
+    calls += 1
+    for sql in revisions:
+        if sql not in candidates:
+            candidates.append(sql)
+
+    if not revisions:
+        stage_trace.append("csc:revision_unparseable:fell_back_to_top1")
+        return WriterResult(
+            sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
+            num_exploration_rounds=2, stage_trace=stage_trace,
+            candidate_sqls=candidates,
+        )
+
+    # Stage 3 -- vote over the revisions
+    revision_groups, _ = group_by_result(revisions, executor, schema.db_id)
+    if not revision_groups:
+        # Every revision is broken. The pre-revision leader executed cleanly, so
+        # keep it rather than returning a query known not to run. Revision can
+        # never replace a working query with a broken one.
+        stage_trace.append("csc:revisions_unexecutable:kept_top1")
+        return WriterResult(
+            sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
+            num_exploration_rounds=2, stage_trace=stage_trace,
+            candidate_sqls=candidates,
+        )
+
+    chosen = revision_groups[0]
+    changed = chosen.sql != groups[0].sql
+    stage_trace.append(
+        f"csc:revised:{chosen.votes}/{len(revisions)}:"
+        f"{'changed_answer' if changed else 'kept_top1'}"
+    )
     return WriterResult(
-        sql=sql,
-        confirmed=bool(sql),
-        num_llm_calls=1,
-        num_exploration_rounds=1,
-        stage_trace=stage_trace,
+        sql=chosen.sql, confirmed=True, num_llm_calls=calls,
+        num_exploration_rounds=2, stage_trace=stage_trace,
         candidate_sqls=candidates,
     )

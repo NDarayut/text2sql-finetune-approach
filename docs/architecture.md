@@ -1,7 +1,7 @@
 # The system
 
-One path, one LLM call per question. This document is the single source of truth
-for what runs. `docs/experiments.md` records how it got here and what each
+One path, one or two LLM calls per question. This document is the single source
+of truth for what runs. `docs/experiments.md` records how it got here and what each
 removed component measured; `docs/papers_summary.md` records what was originally
 borrowed from each paper.
 
@@ -29,19 +29,26 @@ removed". `git show pre-consolidation` has the tree that had it.
         |                    sample values per column from a bounded 50k-row scan.
         |                    Cached per database. src/writer/ddl_prompt.py
         |
-  [4] generate ............. ONE greedy call, temperature 0.0, n=1,
-        |                    max_tokens=1024. <think> reasoning -> <answer> SQL.
+  [4] generate ............. CSC-SQL corrective self-consistency:
+        |                    sample N=8 at T=0.8 -> repair each -> group by
+        |                    executed result -> agree? return it (1 call).
+        |                    Disagree? hand the top 2 groups, each with the rows
+        |                    it returned, to a merge-revision call producing M=8
+        |                    candidates, then vote (2 calls).
         |                    src/writer/ddl_writer.py::run_ddl_writer
         |
   [5] repair ............... deterministic, in place: requote misquoted
         |                    identifiers, resolve hallucinated table/column names,
         |                    fix backticked literals. Unambiguous matches only.
-        |                    src/repair/hallucination.py
+        |                    Runs on every sample BEFORE grouping -- otherwise a
+        |                    repairable query counts as non-executing and loses
+        |                    its vote. src/repair/hallucination.py
         |
   [6] execute + accept
 ```
 
-Entry point: `src/pipeline.py::make_predict_fn` — five parameters, no modes.
+Entry point: `src/pipeline.py::make_predict_fn` — no modes; every parameter is a
+tuning constant, and none of them switch between architectures.
 
 **Backbone**: Qwen2.5-Coder-7B-Instruct-AWQ served by vLLM on GPU 1, port 8000
 (`scripts/serve_writer.sh`). `--writer-model writer` = SFT adapter,
@@ -50,14 +57,23 @@ served or needed, which frees GPU 0.
 
 ## Where it stands
 
-**40.9% BIRD EX** on the stratified 88 (`writer-base`, no adapter) — identical
-to the five-stage pipeline it replaces, at 1/7th the LLM calls.
+**40.9% BIRD EX** on the stratified 88 (`writer-base`, no adapter) for the
+**single-sample** form of this pipeline (`n_generate=1`) — identical to the
+five-stage pipeline it replaced, at 1/7th the LLM calls.
 
 That number is **not yet interpretable**. CSC-SQL reports 58–64% on full dev for
 the same base weights. Two independent configurations of ours both landed on
 exactly 40.9% on the 88, which makes "our slice is harder than dev average" the
 leading hypothesis for the gap — but it is untested. `scripts/run_bird_dev.py`
 is what tests it, and nothing downstream should be trusted until it runs.
+
+CSC sampling sits on top of that and is **unmeasured on this stack**. On the
+paper's own numbers for our exact backbone (Qwen2.5-Coder-7B-Instruct, no GRPO)
+it is worth +2.10 at N=8 and +4.25 at N=64 over plain self-consistency. It is
+gated on sampling diversity — if every sample lands in one group, revision never
+fires and this is exactly the single-call system at 8x the compute. The
+`csc:unanimous:skipped_revision` trace tag counts how often that happens, so the
+system reports its own applicability rather than needing a separate experiment.
 
 ## Design rule
 
@@ -75,7 +91,7 @@ the 7B for a judgement about its own output measured at or near zero. Stages 2,
 | REFINE / retry loop | 0% conversion, three separate times (base, post-prompt-fix, post-SFT). `repeated_prior_sql` fired 26×: shown its own rejected query and told not to repeat, the model repeats. |
 | CONFIRM | Identical set of 14 questions correct with and without, at 21% more calls and 38% more latency. |
 | EXPLORE | Was optional and therefore dead (7B took the opt-out 44/44); forced, worth +1. DDL now carries example values, which plausibly subsumes it. |
-| Self-consistency sampling | n=3 at T=0.6 scored *below* single-shot. 23 of 42 questions unanimous 3/3 with only 7 correct — errors are systematic, not stochastic, so voting cannot help. |
+| Plain self-consistency (vote on raw samples) | n=3 at T=0.6 scored *below* single-shot; 23 of 42 questions unanimous 3/3 with only 7 correct. Majority voting alone assumes independent random errors, which does not hold here. CSC's merge-revision is a different mechanism — it feeds two *result sets* to a discrimination call rather than counting votes — which is why sampling is back in stage 4 while plain SC is not. |
 | Recall safety net | Raised recall, lowered EX at every width (16% @k=15, 12% @k=40). |
 | Three schema-selection modes | Collapsed into one budget test. All 11 BIRD-dev databases fit (max 7,988 tok), so narrowing could only lose information. |
 
@@ -89,19 +105,30 @@ the latter in any measurement since Phase 3. On BIRD it never fires; on Spider
 `scripts/experiments/` holds unmeasured hypotheses, deliberately outside `src/`
 so they cannot quietly become modes:
 
-- `csc_writer.py` — CSC-SQL's inference method (sample 8 at T=0.8, group by
-  executed result, merge-revise the top two groups, vote). Everything from the
-  paper except GRPO. Note this is *not* REFINE: it feeds the model two concrete
-  result sets and asks which matches the question, rather than feeding it its
-  own opinion of its own output.
 - `format_ensemble.py` — generate under both DDL and the retired bullet/JSON
   format and vote. Targets the 12-vs-12 disjointness between two configs that
   tie at 36/88, union 54.5%. This one is ours, not a paper's.
 - `bullet_format.py` — the retired bullet-list prompt, kept only because
   `format_ensemble` needs a second format to ensemble against.
 
-Each gets promoted into the writer if it measures well, or deleted if it does
-not. Neither is reachable from `src/pipeline.py`.
+It gets promoted into the writer if it measures well, or deleted if it does not.
+It is not reachable from `src/pipeline.py`. (CSC-SQL lived here until it was
+promoted into stage 4 on 2026-08-06.)
+
+## What GRPO would add, and why it is not planned
+
+CSC-SQL post-trains both the generator and the merge-reviser with GRPO. We
+implement everything except that. The paper's own numbers argue it is a bad
+trade for us: on Qwen2.5-Coder-7B-Instruct, GRPO is worth +2.68 at N=8 but only
+**+0.49 at N=64** — *"as the sample size n increases, the benefits of GRPO
+training diminish."* Untrained CSC@64 (68.70) even beats GRPO-trained SC@64
+(66.15). Buying samples is cheaper than buying training on this hardware, where
+GRPO would mean co-resident policy, reference and rollout generation across two
+16GB cards.
+
+The caveat from their Table 2: with an *untrained* reviser, M=1 degrades results
+(59.65 vs SC 61.86) while M=4 recovers them (63.95). Our M defaults to 8. Do not
+lower it below 4.
 
 ## Repository layout
 
