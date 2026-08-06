@@ -1,97 +1,131 @@
-# Text-to-SQL System: APEX-SQL + Enterprise Pipeline Shape, LitE-SQL-Trained Writer
+# The system
 
-## Context
+One path, one LLM call per question. This document is the single source of truth
+for what runs. `docs/experiments.md` records how it got here and what each
+removed component measured; `docs/papers_summary.md` records what was originally
+borrowed from each paper.
 
-The goal is a Text-to-SQL system evaluated across BIRD, Spider 1.0, and (first) Spider 2.0-Snow, that is efficient/deployable by default but competitive on hard cases. Three papers were ingested to inform the design:
+Consolidated 2026-08-06. The previous version of this file described the
+three-paper design (APEX-SQL orchestrator + Enterprise pipeline shape +
+LitE-SQL-trained writer). Most of that is no longer in the code — see "What was
+removed". `git show pre-consolidation` has the tree that had it.
 
-- **APEX-SQL**: a training-free agentic hypothesis-verification loop (logical planning → dual-pathway pruning → semantic linking → parallel data profiling → global synthesis, then an EXPLORE/REFINE/SQL/CONFIRM generation loop) that verifies schema semantics against *real executed data* instead of trusting schema metadata alone.
-- **Text2SQL-for-Enterprise (LinkedIn)**: a four-stage pipeline shape (retrieve context → rank context → write query → fix query) backed by persistent indexes (table/column metadata, example queries, domain knowledge), plus a hallucination-repair loop (validate → search → fix).
-- **LitE-SQL**: a training *recipe*, not a system — a schema retriever fine-tuned with a hard-negative contrastive loss, and a SQL-writer model fine-tuned in two stages (SFT, then DPO-based execution-feedback reinforcement).
-
-Decision made in conversation: build the **pipeline** from APEX-SQL + Enterprise (they compose naturally — Enterprise's cross-database clustering doesn't apply since every benchmark question already targets one given database, but its retrieve/rank/write/fix shape and index types do). Use **LitE-SQL's training technique** to produce one of two interchangeable backbones for the pipeline's writer role, and empirically compare it against a base (untuned) instruct model in the exact same pipeline. This isolates what LitE-SQL's fine-tuning actually buys, rather than assuming it.
-
-Hardware available: 2x RTX 4070 (16GB each), 62GB RAM, 72 cores, ~420GB free disk. This rules out full fine-tuning at the paper's original 4xA100 scale — the plan uses QLoRA and quantized local inference throughout. Orchestrator and writer backbones both run locally (no API dependency), confirmed by user preference. Both roles are capped at **7B parameters** per user preference — this keeps the whole system within a single 16GB GPU per role (one GPU serving the orchestrator, one running the writer/training), and keeps the deployability story honest (no larger model quietly doing the real work). The two roles use different 7B models from the same Qwen2.5 family, matched to what each role actually needs: the **writer** is code-specialized (Qwen2.5-Coder-7B-Instruct, matching what LitE-SQL itself fine-tunes), while the **orchestrator** is the general-purpose Qwen2.5-7B-Instruct — its job is logical planning, structured JSON pruning decisions, and role reasoning, with only simple exploratory SQL (`SELECT DISTINCT ... LIMIT 10`-style profiling queries) along the way, so general instruction-following matters more than code specialization there. This does mean the orchestrator is smaller than anything APEX-SQL's own experiments validate, so Phase 3's verification step (does pruning/profiling actually preserve gold columns) is the first real signal on whether a 7B model can carry the agentic loop, not an assumption. Interface is a local Streamlit dashboard for launching benchmark runs and browsing/comparing results. Datasets are not yet downloaded — acquisition is part of the plan.
-
-## Architecture
+## Per question
 
 ```
-                 ┌─────────────── Offline, per-database ───────────────┐
-                 │ Table/column embedding index  (schema linking)      │
-                 │ Example-query index  (from train split gold SQL)    │
-                 │ Domain-knowledge index  (BIRD evidence, where avail)│
-                 └───────────────────────────────────────────────────┘
-                                        │
-Question ──▶ Retrieve Context (embedding search over indexes)
-                                        │
-                     ▼ ORCHESTRATOR (local 7B general model, Qwen2.5-7B-Instruct — not the Coder variant)
-             Logical Planning → Dual-Pathway Pruning → Semantic Linking
-             → Parallel Data Profiling (executes real exploratory SQL)
-             → Global Synthesis  ⇒ confirmed schema subset
-                                        │
-                     ▼ WRITER (swappable: base Qwen2.5-Coder-7B-Instruct, or LitE-SQL-finetuned)
-             Guidance Retrieval (SQL tip library) → EXPLORE/REFINE/SQL/CONFIRM loop
-                                        │
-                     ▼ REPAIR (shared, both backbones)
-             Execute → hallucination check (schema-index validation, since SQLite/Snowflake
-             lack Trino's EXPLAIN VALIDATE) → APEX-SQL-style semantic confirm → retry
-                                        │
-                                  Final SQL
+  question + evidence
+        |
+  [1] introspect ........... tables, columns, dtypes, PK/FK, BIRD column
+        |                    descriptions. Cached per database.
+        |                    src/execution/schema_introspection.py
+        |
+  [2] fit to budget ........ render the full DDL, count tokens against a
+        |                    10,000-token budget. Fits -> hand over everything.
+        |                    Over -> narrow by embedding retrieval + deterministic
+        |                    PK/FK injection. src/writer/schema_budget.py
+        |
+  [3] render DDL ........... CREATE TABLE with dtypes, PRIMARY KEY, FOREIGN KEY,
+        |                    descriptions as comments (<=200 chars), <=3 distinct
+        |                    sample values per column from a bounded 50k-row scan.
+        |                    Cached per database. src/writer/ddl_prompt.py
+        |
+  [4] generate ............. ONE greedy call, temperature 0.0, n=1,
+        |                    max_tokens=1024. <think> reasoning -> <answer> SQL.
+        |                    src/writer/ddl_writer.py::run_ddl_writer
+        |
+  [5] repair ............... deterministic, in place: requote misquoted
+        |                    identifiers, resolve hallucinated table/column names,
+        |                    fix backticked literals. Unambiguous matches only.
+        |                    src/repair/hallucination.py
+        |
+  [6] execute + accept
 ```
 
-Two backbone roles are cleanly separated on purpose: the orchestrator needs open-ended planning/JSON-structured reasoning (never trained by LitE-SQL), the writer needs exactly what LitE-SQL trains for (question+schema+evidence → SQL, and error→corrected-SQL). This lets the base-vs-finetuned comparison swap only the writer while holding everything else fixed.
+Entry point: `src/pipeline.py::make_predict_fn` — five parameters, no modes.
 
-## Repository layout (new)
+**Backbone**: Qwen2.5-Coder-7B-Instruct-AWQ served by vLLM on GPU 1, port 8000
+(`scripts/serve_writer.sh`). `--writer-model writer` = SFT adapter,
+`writer-base` = raw instruct weights. The orchestrator model is no longer
+served or needed, which frees GPU 0.
+
+## Where it stands
+
+**40.9% BIRD EX** on the stratified 88 (`writer-base`, no adapter) — identical
+to the five-stage pipeline it replaces, at 1/7th the LLM calls.
+
+That number is **not yet interpretable**. CSC-SQL reports 58–64% on full dev for
+the same base weights. Two independent configurations of ours both landed on
+exactly 40.9% on the 88, which makes "our slice is harder than dev average" the
+leading hypothesis for the gap — but it is untested. `scripts/run_bird_dev.py`
+is what tests it, and nothing downstream should be trusted until it runs.
+
+## Design rule
+
+Every intervention that has worked on this project replaced a model judgement
+with a mechanism: deterministic PK/FK injection, regex identifier repair,
+removing the EXPLORE opt-out, rendering real DDL. Every intervention that asked
+the 7B for a judgement about its own output measured at or near zero. Stages 2,
+3 and 5 are all mechanism. Stage 4 is the only judgement call left in the system.
+
+## What was removed, and what retired it
+
+| Removed | Measurement |
+|---|---|
+| H-V orchestrator (5 stages) | 69% of pipeline compute; never beat handing over a plain schema. Its main output — the FK join graph — is now stated outright by the DDL. |
+| REFINE / retry loop | 0% conversion, three separate times (base, post-prompt-fix, post-SFT). `repeated_prior_sql` fired 26×: shown its own rejected query and told not to repeat, the model repeats. |
+| CONFIRM | Identical set of 14 questions correct with and without, at 21% more calls and 38% more latency. |
+| EXPLORE | Was optional and therefore dead (7B took the opt-out 44/44); forced, worth +1. DDL now carries example values, which plausibly subsumes it. |
+| Self-consistency sampling | n=3 at T=0.6 scored *below* single-shot. 23 of 42 questions unanimous 3/3 with only 7 correct — errors are systematic, not stochastic, so voting cannot help. |
+| Recall safety net | Raised recall, lowered EX at every width (16% @k=15, 12% @k=40). |
+| Three schema-selection modes | Collapsed into one budget test. All 11 BIRD-dev databases fit (max 7,988 tok), so narrowing could only lose information. |
+
+Schema linking survives only as `src/schema_index/linking.py`, called when a
+schema exceeds the budget. Its role is **fit, not accuracy** — it never earned
+the latter in any measurement since Phase 3. On BIRD it never fires; on Spider
+2.0-Snow, whose enterprise schemas fit no context, it always will.
+
+## Not the system
+
+`scripts/experiments/` holds unmeasured hypotheses, deliberately outside `src/`
+so they cannot quietly become modes:
+
+- `csc_writer.py` — CSC-SQL's inference method (sample 8 at T=0.8, group by
+  executed result, merge-revise the top two groups, vote). Everything from the
+  paper except GRPO. Note this is *not* REFINE: it feeds the model two concrete
+  result sets and asks which matches the question, rather than feeding it its
+  own opinion of its own output.
+- `format_ensemble.py` — generate under both DDL and the retired bullet/JSON
+  format and vote. Targets the 12-vs-12 disjointness between two configs that
+  tie at 36/88, union 54.5%. This one is ours, not a paper's.
+- `bullet_format.py` — the retired bullet-list prompt, kept only because
+  `format_ensemble` needs a second format to ensemble against.
+
+Each gets promoted into the writer if it measures well, or deleted if it does
+not. Neither is reachable from `src/pipeline.py`.
+
+## Repository layout
 
 ```
-data/            downloaded datasets (bird/, spider1/, spider2-snow/) — gitignored
-configs/         yaml: per pipeline-variant / backbone / benchmark run configs
 src/
-  schema_index/  embedding index + example-query index + domain-knowledge index builders
-  orchestrator/  logical planning, dual-pathway pruning, semantic linking, profiling, synthesis
-  writer/        guidance retrieval + EXPLORE/REFINE/SQL/CONFIRM loop, backbone-agnostic
-  repair/        hallucination validation + confirm + retry loop (shared)
-  llm/           unified backbone client interface; vLLM-backed local model adapter
-  execution/     DB adapters: sqlite (BIRD, Spider 1.0), snowflake (Spider 2.0-Snow)
-  pipeline.py    wires the above into one run given a config
-training/
-  retriever/     HN-SupCon contrastive fine-tuning for the schema embedding index
-  sft/           LitE-SQL SFT stage (data prep + QLoRA training script)
-  rft/           LitE-SQL RFT/DPO stage (candidate generation, preference pairs, DPO training)
-eval/
-  harness/       per-benchmark loaders + correct EX scoring rules per benchmark
-  runner.py      runs (pipeline config, backbone, benchmark, split, N) → structured results
-  results/       one folder per run id: per-question predictions + aggregate metrics
-dashboard/
-  app.py         Streamlit: launch runs, browse per-question results, compare runs
-docs/
-  architecture.md      full design writeup (this plan's content, kept current)
-  papers_summary.md    condensed per-paper notes: what was borrowed/adapted/dropped and why
-  experiments.md       running experiment log
+  pipeline.py                the system, one path
+  execution/                 SQLite/Snowflake adapters, schema introspection,
+                             BIRD column descriptions
+  llm/client.py              vLLM OpenAI-compatible HTTP client
+  schema_index/
+    embedding_index.py       Chroma + bge-small-en-v1.5
+    linking.py               retrieval + PK/FK injection (budget overflow only)
+  writer/
+    ddl_prompt.py            DDL rendering, <think>/<answer> prompt and parser
+    schema_budget.py         fit-or-narrow decision
+    ddl_writer.py            the one call, plus deterministic repair wiring
+    types.py                 WriterResult
+  repair/hallucination.py    identifier repair primitives
+eval/                        harness: loaders, scoring, runner
 scripts/
-  download_bird.sh, download_spider1.sh, setup_spider2_snow.md
-README.md
+  run_bird_dev.py            full 1,534-question dev benchmark, resumable
+  run_stratified.py          88-question screening slice
+  serve_writer.sh            vLLM, GPU 1, port 8000
+  experiments/               unmeasured hypotheses (see above)
+training/sft/                QLoRA corpus builder + trainer, keyword guidance
+dashboard/app.py             Streamlit run browser
 ```
-
-## Build phases
-
-**Phase 0 — Environment & data.** `uv`-managed venv; install transformers/peft/trl/bitsandbytes/vllm, chromadb or similar for the vector index, streamlit, sqlite3 (stdlib), snowflake-connector-python. Script BIRD and Spider 1.0 download (both freely downloadable, SQLite-based). Document Spider 2.0-Snow setup as a manual step (needs a Snowflake trial account or their provided sample environment — not something to blindly automate). *Verify:* execute one trivial query against a BIRD SQLite db and a Spider 1.0 db.
-
-**Phase 1 — Eval harness (built before any pipeline code).** Per-benchmark loaders (question, db_id, gold SQL, evidence where present) and correct EX scoring per benchmark (BIRD/Spider 1.0: exact result-set match; Spider 2.0: relaxed match tolerating extra output columns, per the updated-vs-original scoring split APEX-SQL notes). `eval/runner.py` takes a config and produces structured per-question + aggregate results. *Verify:* a trivial "always predict `SELECT 1`" baseline scores correctly (near-zero, no crashes) on a small BIRD sample.
-
-**Phase 2 — Offline indexing.** Table/column embedding index per database; example-query index from each benchmark's train split; domain-knowledge index from BIRD's evidence field (sparse/absent for Spider 1.0/2.0, documented as a known gap). Start with an off-the-shelf embedding model (upgraded in Phase 5). *Verify:* spot-check that top-k retrieval surfaces the gold columns on a handful of BIRD questions.
-
-**Phase 3 — Orchestrator.** Implement the APEX-SQL H-V loop stages (planning, dual-pathway pruning, semantic linking, parallel data profiling — which actually executes exploratory SQL against the target DB, using the Phase 0 execution adapters — and global synthesis), adapting the paper's prompt templates. Serve the orchestrator backbone locally via vLLM (Qwen2.5-7B-Instruct, general-purpose not Coder, one GPU dedicated to it, the other free for the writer/training). *Verify:* run the orchestrator alone on a BIRD/Spider 2.0-Snow sample and check the final pruned schema subset actually contains the gold columns (reusing APEX-SQL's own SRR/NSR/NSF diagnostic) — since a 7B orchestrator is untested territory, if this diagnostic is weak, fall back options are noted in `docs/experiments.md` (e.g. distilling/prompt-simplifying the H-V loop, or reducing loop complexity for a 7B budget) rather than silently upsizing the model.
-
-**Phase 4 — Writer + repair, base backbone first.** Guidance retrieval (adapt APEX-SQL's ~49-tip keyword-matched library) and the EXPLORE/REFINE/SQL/CONFIRM loop, backed initially by the base instruct model. Shared repair loop: execute → check referenced tables/columns against the schema index (our SQLite/Snowflake substitute for Trino's `EXPLAIN ... VALIDATE`) → APEX-SQL-style semantic confirm → retry. *Verify:* full pipeline runs end-to-end on a small BIRD subsample with the base writer, producing executable SQL for the happy path.
-
-**Phase 5 — LitE-SQL fine-tuning (produces the alternate writer).** Optionally upgrade the Phase 2 embedding index with HN-SupCon contrastive fine-tuning. Build SFT training data from BIRD-train/Spider 1.0-train using LitE-SQL's exact input template, QLoRA-tune Qwen2.5-Coder-7B-Instruct (rank sized for 16GB VRAM). Then generate candidates, label by execution success, build DPO preference pairs, and run the RFT/DPO stage on top. *Verify:* reproduce the paper's qualitative ablation pattern (SFT beats base, RFT beats SFT) on a BIRD-dev subsample before trusting the checkpoint.
-
-**Phase 6 — Comparative evaluation.** Run the full pipeline with writer = base model, and again with writer = LitE-SQL-finetuned, across BIRD-dev, Spider 1.0-dev, and the Spider 2.0-Snow subset. Also run each writer standalone (no orchestrator) as a reference point to quantify what the orchestrator adds in accuracy vs. cost (LLM calls, latency). All results saved under `eval/results/<run-id>/`.
-
-**Phase 7 — Dashboard.** Streamlit app over `eval/results/`: a run launcher (pick backbone/pipeline-variant/benchmark/sample size, stream progress), a results browser (per-question: question, gold vs. predicted SQL, execution diff, pass/fail, latency, which stage changed the answer), and a comparison view (EX/latency/cost side-by-side across runs). *Verify:* launch locally against Phase 6 results, confirm all views render.
-
-**Phase 8 — Documentation.** `docs/architecture.md` (this design, kept current), `docs/papers_summary.md` (what was borrowed/adapted/dropped from each paper and why — e.g., Enterprise's cross-DB clustering dropped, `EXPLAIN VALIDATE` substituted), `docs/experiments.md` (running log), and a top-level `README.md` with setup + run instructions.
-
-## Verification summary
-
-Each phase has its own gate above (executes without crashing + produces the expected sanity-check signal) before moving to the next. The end-to-end verification is Phase 6 + 7: the dashboard should be able to display, for BIRD/Spider 1.0/Spider 2.0-Snow, an EX comparison between (base writer, finetuned writer) × (with orchestrator, without orchestrator), which directly answers the question this whole project is organized around.

@@ -25,9 +25,10 @@ bash scripts/download_spider1.sh
 |---|---|
 | `src/execution/` | DB execution adapters (SQLite for BIRD/Spider 1.0, Snowflake for Spider 2.0-Snow) |
 | `src/schema_index/` | Offline embedding / example-query / domain-knowledge indexes |
-| `src/orchestrator/` | APEX-SQL-style hypothesis-verification loop for schema linking |
-| `src/writer/` | SQL generation loop (guidance retrieval + EXPLORE/REFINE/SQL/CONFIRM), backbone-agnostic |
-| `src/repair/` | Shared hallucination-check + confirm + retry loop |
+| `src/pipeline.py` | The system: one path, one LLM call per question (see `docs/architecture.md`) |
+| `src/writer/` | DDL rendering, schema-budget fit, the generation call |
+| `src/repair/` | Deterministic identifier repair |
+| `scripts/experiments/` | Unmeasured hypotheses, deliberately outside `src/` |
 | `src/llm/` | Unified local-model client interface (vLLM-backed) |
 | `training/` | LitE-SQL retriever/SFT/RFT fine-tuning scripts |
 | `eval/` | Benchmark loaders, EX scoring, run harness, stored results |

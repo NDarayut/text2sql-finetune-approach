@@ -46,11 +46,24 @@ from src.writer.ddl_prompt import (
     format_schema_ddl,
     parse_think_answer,
 )
-from src.writer.loop import _result_signature
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, fit_schema_to_budget
 from src.writer.types import WriterResult
 
 DEFAULT_MAX_TOKENS = 1024  # arm D's reasoning measured ~500 tokens
+
+
+def _result_signature(result) -> frozenset:
+    """Order-independent multiset of result rows -- the same equality BIRD's
+    scorer uses (eval/harness/scoring.exact_match_ex), so two candidates 'agree'
+    here exactly when they would score identically.
+
+    A frozenset of (row, count) pairs rather than a sorted tuple: sorting the
+    rows raises TypeError the moment a result column mixes NULL with text
+    (`'<' not supported between instances of 'str' and 'NoneType'`), which any
+    LEFT JOIN or sparse column can produce. Set equality is the multiset
+    equality we actually want, and it never compares two rows to each other.
+    """
+    return frozenset(Counter(tuple(row) for row in result.rows).items())
 
 
 class DDLSchemaCache:
@@ -174,17 +187,17 @@ def run_ddl_writer(
     embedding_index: SchemaEmbeddingIndex | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     retrieval_top_k: int = 25,
-    self_consistency_n: int = 1,
-    temperature: float = 0.8,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> WriterResult:
-    """One call (or n parallel samples), DDL in, repaired SQL out.
+    """One greedy call, DDL in, repaired SQL out.
 
-    self_consistency_n > 1 draws n samples in a single vLLM request -- n
-    sequences share one prefill, so the schema-heavy prompt is encoded once --
-    and votes on the executed result. Left at 1 by default: whether sampling
-    has headroom on this backbone is unmeasured at the new baseline, and the
-    one measurement we have (n=3, T=0.6, old pipeline) said it does not.
+    Greedy rather than sampled-and-voted on purpose: sampling diversity measured
+    near-useless on this backbone (n=3 at T=0.6 scored below single-shot; 23 of
+    42 questions were unanimous 3/3 with only 7 correct -- the errors are
+    systematic, not stochastic). Voting assumes independent random errors, which
+    is the assumption that does not hold here. scripts/experiments/csc_writer.py
+    revisits sampling at T=0.8 with a different selection mechanism; that is an
+    experiment, not the system.
     """
     cache = ddl_cache or DDLSchemaCache(executor)
     stage_trace: list[str] = []
@@ -204,13 +217,7 @@ def run_ddl_writer(
     messages = ddl_sql_prompt(question, evidence, ddl)
     repair_scope = _effective_schema(schema, final_schema)
 
-    greedy = self_consistency_n <= 1
-    response = client.chat(
-        messages,
-        temperature=0.0 if greedy else temperature,
-        max_tokens=max_tokens,
-        n=1 if greedy else self_consistency_n,
-    )
+    response = client.chat(messages, temperature=0.0, max_tokens=max_tokens, n=1)
 
     repaired: list[str] = []
     for text in response.texts:
@@ -228,13 +235,9 @@ def run_ddl_writer(
             num_exploration_rounds=1, stage_trace=stage_trace, candidate_sqls=[],
         )
 
-    if greedy:
-        sql, candidates = repaired[0], repaired[:1]
-        result = executor.execute(sql, db_id=schema.db_id)
-        stage_trace.append("executed" if result.success else "execution_error")
-    else:
-        sql, vote_note, candidates = _pick_by_vote(repaired, executor, schema.db_id)
-        stage_trace.append(f"self_consistency:{vote_note}")
+    sql, candidates = repaired[0], repaired[:1]
+    result = executor.execute(sql, db_id=schema.db_id)
+    stage_trace.append("executed" if result.success else "execution_error")
 
     return WriterResult(
         sql=sql,
@@ -243,94 +246,4 @@ def run_ddl_writer(
         num_exploration_rounds=1,
         stage_trace=stage_trace,
         candidate_sqls=candidates,
-    )
-
-
-def run_format_ensemble(
-    client: LLMClient,
-    executor: SQLExecutor,
-    schema: DatabaseSchema,
-    question: str,
-    evidence: str | None = None,
-    ddl_cache: DDLSchemaCache | None = None,
-    embedding_index: SchemaEmbeddingIndex | None = None,
-    token_budget: int = DEFAULT_TOKEN_BUDGET,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
-) -> WriterResult:
-    """Generates under both prompt formats and votes on the executed result.
-
-    Motivation is this project's own measurement, not a paper's. Two configs
-    that *tie* at 36/88 shared only 24 correct answers -- 12 questions were
-    solved only by the DDL format and 12 only by the old pipeline, union 54.5%.
-    Meanwhile temperature diversity measured near-useless (23/42 unanimous at
-    T=0.6; pass@8 == greedy on an 11-question probe). So on this backbone,
-    *prompt format* is a far stronger diversity source than sampling
-    temperature, which inverts the assumption CSC-SQL's self-consistency rests
-    on.
-
-    Two calls, both greedy, so the diversity is structural rather than
-    stochastic. With only two candidates a "vote" cannot break a tie on counts
-    alone -- when the two disagree, the DDL query wins, because it is the
-    stronger arm standalone (40.9% vs 33.0%). That is a prior, not a
-    measurement, and it is the first thing to check if this underperforms.
-
-    Unmeasured. Implemented so it can be evaluated, not because it is known to
-    work: the union figure it targets is an oracle ceiling, and no selection
-    mechanism in this project has ever converted one.
-    """
-    from src.writer import prompts
-    from src.writer.loop import _value_docs
-
-    cache = ddl_cache or DDLSchemaCache(executor)
-    stage_trace: list[str] = []
-
-    final_schema, note = fit_schema_to_budget(
-        schema=schema,
-        question=question,
-        evidence=evidence,
-        render=lambda fs: cache.render(schema, fs),
-        embedding_index=embedding_index,
-        token_budget=token_budget,
-    )
-    stage_trace.append(note)
-    repair_scope = _effective_schema(schema, final_schema)
-
-    ddl_messages = ddl_sql_prompt(question, evidence, cache.render(schema, final_schema))
-    ddl_text = client.chat(ddl_messages, temperature=0.0, max_tokens=max_tokens).text
-    ddl_sql = parse_think_answer(ddl_text)
-
-    bullet_messages = prompts.sql_generation_prompt(
-        question, evidence, repair_scope, [], "", None, _value_docs(schema)
-    )
-    bullet_text = client.chat(
-        bullet_messages, temperature=0.0, max_tokens=512, json_mode=True
-    ).text
-    from src.llm.client import parse_json_response
-    from src.writer.loop import _extract_sql
-
-    try:
-        bullet_sql = _extract_sql(parse_json_response(bullet_text))
-    except Exception:
-        bullet_sql = ""
-
-    candidates = []
-    for sql in (ddl_sql, bullet_sql):
-        if not sql:
-            continue
-        sql, notes = repair_sql(sql, schema, repair_scope)
-        stage_trace += notes
-        candidates.append(sql)
-
-    if not candidates:
-        stage_trace.append("no_sql_parsed")
-        return WriterResult(sql="", confirmed=False, num_llm_calls=2,
-                            num_exploration_rounds=1, stage_trace=stage_trace)
-
-    chosen, vote_note, all_candidates = _pick_by_vote(candidates, executor, schema.db_id)
-    agreed = len(candidates) == 2 and vote_note.startswith("vote:2")
-    stage_trace.append(f"ensemble:{'agree' if agreed else 'disagree'}:{vote_note}")
-
-    return WriterResult(
-        sql=chosen, confirmed=bool(chosen), num_llm_calls=2,
-        num_exploration_rounds=1, stage_trace=stage_trace, candidate_sqls=all_candidates,
     )

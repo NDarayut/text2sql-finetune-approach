@@ -1,4 +1,4 @@
-"""Benchmarks a writer_mode over the **full BIRD dev set** (1,534 questions).
+"""Benchmarks the system over the **full BIRD dev set** (1,534 questions).
 
 This is the run that makes our numbers comparable to published ones. Everything
 measured so far has been on the stratified 88, which is a screening slice: it
@@ -13,25 +13,16 @@ question 1,200 would be worse than the measurement is worth. Predictions are
 appended as they complete and already-answered qids are skipped on restart, so
 re-invoking the same --run-name continues where it stopped.
 
-Both backbones must be serving first:
+The writer must be serving first:
     scripts/serve_writer.sh         # GPU 1, port 8000
-    scripts/serve_orchestrator.sh   # GPU 0, port 8001 (legacy writer_mode only)
 
-Cost, extrapolated from the stratified 88 at ~4 questions/minute:
-
-    --writer-mode ddl        1 request/q      ~6-7 hours
-    --writer-mode ensemble   2 requests/q     ~11 hours
-    --writer-mode csc        2 requests/q,
-                             8+8 sequences    much longer -- use --limit
-    --writer-mode legacy     7.3 calls/q      ~30+ hours (not recommended)
-
-For anything but `ddl`, prefer `--limit 400` first: 400 questions is enough to
-separate configurations that differ by more than ~4 points, and costs a third of
-the time.
+Cost: one request per question. Estimated ~6-9 hours for full dev, extrapolated
+from short-call latencies on the stratified 88 -- the DDL path's own
+per-question latency has never been recorded. Run --limit 50 first and read the
+printed rate before committing to the full run.
 
 Example:
-    uv run python scripts/run_bird_dev.py --writer-mode ddl --run-name devfull_ddl
-    uv run python scripts/run_bird_dev.py --writer-mode csc --limit 400 --run-name dev400_csc
+    uv run python scripts/run_bird_dev.py --writer-model writer-base --run-name devfull
 """
 
 from __future__ import annotations
@@ -112,21 +103,12 @@ def summarize(records: list[dict], elapsed: float) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--writer-mode", choices=["ddl", "ensemble", "csc", "legacy"], default="ddl")
     parser.add_argument("--limit", type=int, default=0, help="first N dev questions; 0 = all 1,534")
     parser.add_argument("--run-name", default="bird_dev")
-    parser.add_argument("--self-consistency-n", type=int, default=1)
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--csc-n-generate", type=int, default=8)
-    parser.add_argument("--csc-n-revise", type=int, default=8)
-    parser.add_argument("--csc-top-k-groups", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET)
-    parser.add_argument("--schema-mode", choices=["orchestrator", "full", "retrieval"],
-                        default="orchestrator", help="legacy writer_mode only")
     parser.add_argument("--writer-model", default="writer",
                         help="'writer' = SFT adapter, 'writer-base' = raw instruct weights")
     parser.add_argument("--writer-url", default="http://localhost:8000")
-    parser.add_argument("--orchestrator-url", default="http://localhost:8001")
     parser.add_argument("--no-resume", action="store_true", help="discard prior predictions")
     args = parser.parse_args()
 
@@ -135,9 +117,9 @@ def main() -> None:
         questions = questions[: args.limit]
     db_ids = sorted({q.db_id for q in questions})
     print(f"{len(questions)} questions across {len(db_ids)} databases")
-    print(f"writer_mode={args.writer_mode} model={args.writer_model}\n")
+    print(f"model={args.writer_model}\n")
 
-    run_dir = RESULTS_ROOT / f"{args.run_name}_{args.writer_mode}"
+    run_dir = RESULTS_ROOT / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     records_path = run_dir / "predictions.jsonl"
     if args.no_resume and records_path.exists():
@@ -149,7 +131,7 @@ def main() -> None:
 
     executor = SQLiteExecutor(SQLITE_ROOT)
     # Indexing every dev database is only needed when a schema can overflow the
-    # budget (or for legacy schema_mode); on BIRD nothing does, but building it
+    # budget; on BIRD nothing does, but building it
     # keeps the retrieval fallback available rather than silently absent.
     index = SchemaEmbeddingIndex(persist_dir=INDEX_DIR, collection_name=COLLECTION)
     for db_id in db_ids:
@@ -157,16 +139,8 @@ def main() -> None:
     print(f"indexed {len(db_ids)} databases\n")
 
     predict_fn = make_predict_fn(
-        orchestrator_client=VLLMClient(base_url=args.orchestrator_url, model="orchestrator"),
         writer_client=VLLMClient(base_url=args.writer_url, model=args.writer_model),
         embedding_index=index,
-        writer_mode=args.writer_mode,
-        csc_n_generate=args.csc_n_generate,
-        csc_n_revise=args.csc_n_revise,
-        csc_top_k_groups=args.csc_top_k_groups,
-        schema_mode=args.schema_mode,
-        self_consistency_n=args.self_consistency_n,
-        temperature=args.temperature,
         token_budget=args.token_budget,
     )
 
@@ -229,7 +203,6 @@ def main() -> None:
 
     records = [done[q.qid] for q in questions if q.qid in done]
     summary = summarize(records, time.time() - started)
-    summary["writer_mode"] = args.writer_mode
     summary["writer_model"] = args.writer_model
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     (run_dir / "status.json").write_text(json.dumps(

@@ -13,16 +13,16 @@ the full schema, measure it, and narrow only if it exceeds the budget. On BIRD
 this is a no-op; on a large schema it degrades gracefully instead of failing.
 
 Narrowing uses embedding retrieval plus deterministic PK/FK injection
-(`retrieval_only_schema`), not the H-V loop -- same reason: the loop's judgement
-stages have never paid for themselves, and the join keys it was meant to find
-are read straight off the schema.
+(`schema_index.linking.retrieval_only_schema`). The H-V loop that used to do
+this was retired: its judgement stages never paid for themselves, and the join
+keys it was meant to find are read straight off the schema.
 """
 
 from __future__ import annotations
 
 from src.execution.schema_introspection import DatabaseSchema
-from src.orchestrator.schema_linking import retrieval_only_schema
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
+from src.schema_index.linking import retrieval_only_schema
 
 # Leaves room in a 16k context for the question, the reasoning the writer emits
 # (~500 tokens measured on arm D) and a margin for the chat template.

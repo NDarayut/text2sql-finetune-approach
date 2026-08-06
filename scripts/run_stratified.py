@@ -68,30 +68,12 @@ def main() -> None:
     parser.add_argument("--per-db", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--run-name", default="stratified")
-    parser.add_argument("--writer-mode", choices=["ddl", "ensemble", "csc", "legacy"], default="ddl",
-                        help="ddl = 1-call DDL+reasoning writer (default since the format "
-                             "ablation); ensemble = ddl plus a bullet/JSON candidate, voted; "
-                             "csc = CSC-SQL inference (sample, group, merge-revise top 2, vote); "
-                             "legacy = the APEX-SQL EXPLORE/REFINE/SQL/CONFIRM loop")
-    parser.add_argument("--csc-n-generate", type=int, default=8, help="CSC stage-1 samples")
-    parser.add_argument("--csc-n-revise", type=int, default=8, help="CSC merge-revision samples")
-    parser.add_argument("--csc-top-k-groups", type=int, default=2,
-                        help="vote groups fed to merge revision; the paper finds 2 best")
     parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET,
-                        help="narrow the schema only when its DDL exceeds this (ddl/ensemble)")
-    parser.add_argument("--temperature", type=float, default=0.8,
-                        help="sampling temperature when --self-consistency-n > 1")
-    parser.add_argument("--max-rounds", type=int, default=3)
-    parser.add_argument("--self-consistency-n", type=int, default=1)
-    parser.add_argument("--exhausted-fallback", choices=["first", "last"], default="first")
-    parser.add_argument("--schema-mode", choices=["orchestrator", "full", "retrieval"],
-                        default="orchestrator",
-                        help="how the writer's schema is chosen (legacy only); "
-                             "see src/pipeline.make_predict_fn")
+                        help="narrow the schema only when its DDL exceeds this")
     parser.add_argument("--retrieval-top-k", type=int, default=25)
-    parser.add_argument("--confirm", action="store_true", help="re-enable the CONFIRM stage (off by default; measured to change no outcomes)")
     parser.add_argument("--writer-url", default="http://localhost:8000")
-    parser.add_argument("--orchestrator-url", default="http://localhost:8001")
+    parser.add_argument("--writer-model", default="writer",
+                        help="'writer' = SFT adapter, 'writer-base' = raw instruct weights")
     args = parser.parse_args()
 
     sample = stratified_sample(args.per_db, args.seed)
@@ -104,21 +86,10 @@ def main() -> None:
         index.index_schema(introspect(executor, db_id))
 
     predict_fn = make_predict_fn(
-        orchestrator_client=VLLMClient(base_url=args.orchestrator_url, model="orchestrator"),
-        writer_client=VLLMClient(base_url=args.writer_url, model="writer"),
+        writer_client=VLLMClient(base_url=args.writer_url, model=args.writer_model),
         embedding_index=index,
-        writer_mode=args.writer_mode,
-        csc_n_generate=args.csc_n_generate,
-        csc_n_revise=args.csc_n_revise,
-        csc_top_k_groups=args.csc_top_k_groups,
         token_budget=args.token_budget,
-        temperature=args.temperature,
-        schema_mode=args.schema_mode,
         retrieval_top_k=args.retrieval_top_k,
-        max_rounds=args.max_rounds,
-        self_consistency_n=args.self_consistency_n,
-        exhausted_fallback=args.exhausted_fallback,
-        use_confirm=args.confirm,
     )
 
     run_id = run_benchmark(

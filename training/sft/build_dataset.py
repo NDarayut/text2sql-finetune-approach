@@ -60,7 +60,7 @@ from src.execution.schema_introspection import DatabaseSchema, introspect
 from src.execution.sql_analysis import extract_referenced_tables_columns
 from src.execution.sqlite_adapter import SQLiteExecutor
 from src.writer import prompts
-from src.writer.guidance import retrieve_guidance
+from training.sft.guidance import retrieve_guidance
 
 TRAIN_DIR = "data/bird/train"
 TRAIN_SQLITE_ROOT = "data/bird/train/train_databases"
