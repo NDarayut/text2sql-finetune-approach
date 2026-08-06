@@ -38,6 +38,7 @@ import json
 import multiprocessing as mp
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
@@ -46,6 +47,8 @@ CORPUS = Path("data/grpo/merge_revision_corpus.jsonl")
 TRAIN_DBS = Path("data/bird/train/train_databases")
 BASE_MODEL = "Qwen/Qwen2.5-Coder-3B-Instruct"
 OUT_DIR = Path("out/grpo-reviser")
+
+ROW_CAP = 500_000
 
 _ANSWER = re.compile(r"<answer>(.*?)</answer>", re.S)
 _THINK = re.compile(r"<think>.*?</think>", re.S)
@@ -71,6 +74,27 @@ def format_reward(text: str) -> float:
 # way it stalled the benchmark run at question 101. A timeout inside the same
 # process cannot interrupt a blocking sqlite3 C call, so it has to be a process.
 
+def _result_digest(rows) -> str:
+    """Order-independent fingerprint of a result set.
+
+    Sent back from the child instead of the rows themselves. A query can return
+    thousands of rows and pickling those through a pipe was the dominant cost of
+    the reward function -- and we never need the rows, only whether two results
+    are equal.
+
+    Rows are keyed by repr and sorted as strings: sorting the tuples directly
+    raises TypeError the moment a column mixes NULL with text, which any LEFT
+    JOIN can produce. Counting first preserves multiset semantics, which is the
+    equality BIRD's scorer uses.
+    """
+    import hashlib
+    from collections import Counter
+
+    counts = Counter(repr(tuple(r)) for r in rows)
+    blob = f"n={len(rows)}\n" + "\n".join(f"{n}x{row}" for row, n in sorted(counts.items()))
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+
+
 def _run_sql(conn_path: str, sql: str, q: mp.Queue) -> None:
     import sqlite3
 
@@ -78,13 +102,26 @@ def _run_sql(conn_path: str, sql: str, q: mp.Queue) -> None:
         conn = sqlite3.connect(conn_path)
         conn.execute("PRAGMA query_only = ON")
         cur = conn.execute(sql)
-        q.put(("ok", cur.fetchmany(10_000)))
+        # Bounded: a join that returns millions of rows can finish inside the
+        # timeout and then OOM the child materialising them. BIRD answers are
+        # small, so a query at the cap is not a plausible answer anyway; the
+        # row count goes into the digest so a capped result never compares equal
+        # to an uncapped one.
+        rows = cur.fetchmany(ROW_CAP)
+        q.put(("ok", _result_digest(rows)))
         conn.close()
     except Exception as exc:
         q.put(("err", str(exc)))
 
 
-def execute(db_id: str, sql: str, timeout: float = 10.0):
+def execute(db_id: str, sql: str, timeout: float = 30.0) -> str | None:
+    """Digest of the query's result set, or None if it failed or timed out.
+
+    The timeout is generous (30s, matching SQLiteExecutor) because a reward that
+    depends on machine load is a reward that injects noise into training: a query
+    which passes when run alone and times out when twelve run at once would flip
+    its own label. Anything still running after 30s is not a usable answer.
+    """
     if not sql.strip():
         return None
     path = TRAIN_DBS / db_id / f"{db_id}.sqlite"
@@ -105,26 +142,40 @@ def execute(db_id: str, sql: str, timeout: float = 10.0):
 
 
 def results_match(a, b) -> bool:
-    """Order-independent multiset equality -- the same comparison BIRD's scorer
-    uses, so the reward agrees with the metric we report."""
-    if a is None or b is None:
-        return False
-    from collections import Counter
-
-    return Counter(map(tuple, a)) == Counter(map(tuple, b))
+    """Digest equality. None means the query failed, and a failure never matches
+    anything -- including another failure."""
+    return a is not None and b is not None and a == b
 
 
-def build_reward(gold_cache: dict):
+def build_reward(gold_cache: dict, workers: int = 12, cache_cap: int = 200_000):
+    pred_cache: dict = {}
+
+    def rows_for(db: str, sql: str):
+        key = (db, sql)
+        if key not in pred_cache:
+            if len(pred_cache) >= cache_cap:
+                pred_cache.clear()  # bounded; a long run must not grow without limit
+            pred_cache[key] = execute(db, sql)
+        return pred_cache[key]
+
     def reward_fn(completions, db_id, gold_sql, **kwargs) -> list[float]:
+        texts = [c[0]["content"] if isinstance(c, list) else c for c in completions]
+
+        # gold first and sequentially: one query per distinct (db, gold), and
+        # they are shared across every completion in the group
+        for db, gold in zip(db_id, gold_sql):
+            if (db, gold) not in gold_cache:
+                gold_cache[(db, gold)] = execute(db, gold)
+
+        with ThreadPoolExecutor(max_workers=min(workers, max(1, len(texts)))) as pool:
+            pred = list(pool.map(
+                lambda t: rows_for(t[0], extract_answer(t[1])),
+                list(zip(db_id, texts)),
+            ))
+
         out = []
-        for comp, db, gold in zip(completions, db_id, gold_sql):
-            text = comp[0]["content"] if isinstance(comp, list) else comp
-            key = (db, gold)
-            if key not in gold_cache:
-                gold_cache[key] = execute(db, gold)
-            gold_rows = gold_cache[key]
-            pred_rows = execute(db, extract_answer(text))
-            r_ex = 1.0 if results_match(pred_rows, gold_rows) else 0.0
+        for text, db, gold, pred_rows in zip(texts, db_id, gold_sql, pred):
+            r_ex = 1.0 if results_match(pred_rows, gold_cache[(db, gold)]) else 0.0
             out.append(r_ex + 0.1 * format_reward(text))
         return out
 
@@ -150,6 +201,8 @@ def main() -> None:
                          "per prompt, so peak memory scales with prompt length; the "
                          "corpus tail reaches ~21k tokens and would OOM a 16GB card. "
                          "8192 keeps 96%% of rows.")
+    ap.add_argument("--reward-workers", type=int, default=12,
+                    help="concurrent SQL executions when scoring a batch")
     ap.add_argument("--vllm-url", default=None,
                     help="e.g. http://localhost:8002 to generate rollouts on the other GPU")
     args = ap.parse_args()
@@ -217,7 +270,7 @@ def main() -> None:
         train_dataset=split["train"],
         eval_dataset=split["test"],
         processing_class=tok,
-        reward_funcs=[build_reward({})],
+        reward_funcs=[build_reward({}, workers=args.reward_workers)],
         peft_config=LoraConfig(
             r=32, lora_alpha=64, lora_dropout=0.05, bias="none",
             task_type="CAUSAL_LM",
