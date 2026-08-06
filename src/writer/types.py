@@ -16,3 +16,9 @@ class WriterResult:
     # The gap between the two is accuracy the framework is discarding through
     # its selection logic rather than failing to produce.
     candidate_sqls: list[str] = field(default_factory=list)
+    # The query that led the vote *before* merge revision ran, when it ran at
+    # all. Without this, "revision changed the answer on 496 questions" cannot
+    # be split into fixes and regressions -- the final SQL alone says a change
+    # happened, not whether it helped. That split is the whole point of
+    # comparing a trained reviser against an untrained one.
+    pre_revision_sql: str | None = None

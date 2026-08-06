@@ -536,6 +536,104 @@ Caveat: 12 vs 12 on n=88 is a small-sample split; the symmetry is likely partly 
 
 The two blank orchestrator-off cells are next: the Phase 4 handoff flagged that the orchestrator's 2.3x latency for no net EX "may change against a trained writer", and that is now testable.
 
+
+## Full BIRD dev, 2026-08-06 — the harness-validation control
+
+`devfull_csc`, all **1,534** questions, `writer-base` (no adapter), CSC writer
+N=8/M=8/top-2 at T=0.8. This is the run Phase 6 has needed since Phase 3: the
+first time our numbers are comparable to a published result rather than to
+themselves.
+
+| | |
+|---|---|
+| **EX** | **54.56%** (837/1534) |
+| **Oracle EX** | **68.84%** |
+| Lost to selection | **219** (14.3%) |
+| Executes | 98.0% |
+| Avg LLM calls | 1.59 |
+| Avg latency | 30.8s |
+
+| difficulty | n | EX |
+|---|---|---|
+| simple | 925 | 60.8% |
+| moderate | 464 | 46.1% |
+| challenging | 145 | 42.1% |
+
+### What it settles
+
+**The stratified 88 was hard; our stack was not 20 points down.** The 88 scored
+40.9%; dev average is 54.6%. The hypothesis that has hung over every measurement
+since Phase 3 — "we cannot interpret our own number" — is resolved. The real gap
+to CSC-SQL's published CSC@8 on these exact weights (64.28%) is **9.7 points**,
+not 21.
+
+**Generation is no longer the constraint. Selection is.** Our oracle EX of
+68.84% is *above* their published CSC@8. A correct query is already in our
+candidate set on 69% of questions, and we discard it on 219 of them. Every prior
+run in this project measured `n_lost_to_selection` = 0 — generation was always
+the binding constraint. It no longer is, because CSC finally produces a
+candidate pool worth choosing from. This is what the GRPO reviser targets.
+
+### The branch, at full scale
+
+| branch | n | share | EX |
+|---|---|---|---|
+| unanimous (1 call) | 600 | 39% | 73.5% |
+| revised (2 calls) | 904 | 59% | 43.8% |
+| nothing executed | 30 | 2% | 0.0% |
+
+Revision fired on 59% of questions and **changed the answer on 496** of them,
+keeping the sample leader on 408. The diversity gate CSC is conditioned on is
+comfortably open — the earlier 11-question probe that found `pass@8 == greedy`
+was measuring the retired bullet/JSON format and does not describe this system.
+
+**Do not read the 73.5%-vs-43.8% split as revision hurting.** Disagreement among
+samples is itself a difficulty signal: the model agrees with itself on easy
+questions. The two buckets are not comparable populations.
+
+### The gap this exposed, and why it blocks the A/B
+
+We cannot currently answer *"does merge-revision help?"* from stored data. The
+record keeps the final SQL and the full candidate list, but not **which
+candidate led the vote before revision ran**. So of the 496 answers revision
+changed, we cannot say how many it fixed and how many it broke.
+
+That is precisely the quantity tomorrow's base-vs-trained comparison needs to
+attribute, so `pre_revision_sql` is now recorded (see below).
+
+A related signal in the meantime: among the 219 questions lost to selection, the
+correct candidate was the **first-sampled** one 55 times. Sampling order carries
+no authority, but it does mean a correct answer was present from the very first
+draw and the machinery moved away from it.
+
+### Worst databases
+
+| db | n | EX |
+|---|---|---|
+| thrombosis_prediction | 163 | 40.5% |
+| debit_card_specializing | 64 | 42.2% |
+| california_schools | 89 | 44.9% |
+| formula_1 | 174 | 47.7% |
+
+`california_schools` at 44.9% is worth noting: every screening measurement
+before this run was drawn from it or weighted toward it, and it is
+roughly 10 points below dev average.
+
+### Two defects found by this run
+
+**`SQLiteExecutor` had no query timeout.** The run stalled at 1,526/1,534 with
+both GPUs idle and vLLM reporting zero requests: five worker threads were
+blocked inside sqlite3 forever on generated cartesian products over
+`european_football_2` and `codebase_community`. Fixed with sqlite's progress
+handler (30s default) — `signal.alarm` fires only on the main thread and a
+thread-side timeout cannot interrupt a blocking call into the sqlite C library.
+
+**The runner was sequential and left the GPUs idle.** Measured at 0% utilisation
+for 30-second stretches with one request in flight. Now `--workers` threads
+across one vLLM replica per GPU: **2.0 → 17.5 q/min**, ETA 12.2h → 1.4h. Full
+dev is now a routine measurement rather than an expedition, which is what makes
+a properly powered A/B possible at all.
+
 ## Phase 7 — Dashboard
 
 (not started)

@@ -47,7 +47,11 @@ from src.writer.ddl_writer import (  # noqa: E402
     merge_revision_prompt,
     repair_sql,
 )
-from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, fit_schema_to_budget
+from src.writer.schema_budget import (  # noqa: E402
+    DEFAULT_TOKEN_BUDGET,
+    estimate_tokens,
+    fit_schema_to_budget,
+)
 
 TRAIN_JSON = Path("data/bird/train/train.json")
 TRAIN_DBS = Path("data/bird/train/train_databases")
@@ -107,6 +111,21 @@ def main() -> None:
             print(f"  skip {db}: {type(exc).__name__}: {exc}")
         if i % 10 == 0:
             print(f"  {i}/{len(db_ids)}", flush=True)
+    # Drop databases whose DDL cannot fit the writer's context at all. We build
+    # this corpus without a retriever, so fit_schema_to_budget has nothing to
+    # narrow with and hands over the full schema -- which the server rejects
+    # with a 400. That is the right call at inference time (a silently truncated
+    # schema missing the gold table is worse than a loud failure) but here it
+    # just burns requests. On BIRD-train exactly one database qualifies:
+    # works_cycles, at ~25.7k tokens against a 16k context.
+    too_big = []
+    for db in list(usable):
+        if estimate_tokens(ddl_cache.render(schema_cache[db], None)) > DEFAULT_TOKEN_BUDGET:
+            too_big.append(db)
+            usable.remove(db)
+    if too_big:
+        print(f"skipping {len(too_big)} database(s) larger than the context: {', '.join(too_big)}")
+
     questions = [q for q in questions if q["db_id"] in set(usable) and q["qid"] not in done]
     print(f"warm. {len(questions)} questions to process\n", flush=True)
 

@@ -250,6 +250,7 @@ def main() -> None:
         latency = time.time() - t0
 
         candidates = extra[0] if extra else []
+        pre_revision_sql = extra[1] if len(extra) > 1 else None
         gold_result = ex.execute(q.gold_sql, db_id=q.db_id)
         pred_result = ex.execute(predicted_sql, db_id=q.db_id) if predicted_sql else None
         ex_correct = bool(pred_result and score("bird", pred_result, gold_result))
@@ -273,6 +274,9 @@ def main() -> None:
             "num_llm_calls": n_calls, "num_exploration_rounds": n_rounds,
             "latency_seconds": latency, "stage_trace": trace,
             "candidate_sqls": candidates,
+            # lets a base-vs-trained comparison split "revision changed the
+            # answer" into fixes and regressions, which the final SQL cannot
+            "pre_revision_sql": pre_revision_sql,
         }
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:

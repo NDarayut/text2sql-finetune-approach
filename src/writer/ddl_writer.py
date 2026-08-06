@@ -390,7 +390,7 @@ def run_ddl_writer(
         return WriterResult(
             sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
             num_exploration_rounds=2, stage_trace=stage_trace,
-            candidate_sqls=candidates,
+            candidate_sqls=candidates, pre_revision_sql=groups[0].sql,
         )
 
     # Stage 3 -- vote over the revisions
@@ -403,7 +403,7 @@ def run_ddl_writer(
         return WriterResult(
             sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
             num_exploration_rounds=2, stage_trace=stage_trace,
-            candidate_sqls=candidates,
+            candidate_sqls=candidates, pre_revision_sql=groups[0].sql,
         )
 
     chosen = revision_groups[0]
@@ -415,5 +415,5 @@ def run_ddl_writer(
     return WriterResult(
         sql=chosen.sql, confirmed=True, num_llm_calls=calls,
         num_exploration_rounds=2, stage_trace=stage_trace,
-        candidate_sqls=candidates,
+        candidate_sqls=candidates, pre_revision_sql=groups[0].sql,
     )

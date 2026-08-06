@@ -121,6 +121,7 @@ def make_predict_fn(
             result.num_exploration_rounds,
             result.stage_trace,
             result.candidate_sqls,
+            result.pre_revision_sql,
         )
 
     return predict_fn
