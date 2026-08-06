@@ -145,6 +145,11 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-completion-tokens", type=int, default=768)
     ap.add_argument("--eval-frac", type=float, default=0.05)
+    ap.add_argument("--max-prompt-tokens", type=int, default=8192,
+                    help="drop longer prompts. GRPO holds num_generations sequences "
+                         "per prompt, so peak memory scales with prompt length; the "
+                         "corpus tail reaches ~21k tokens and would OOM a 16GB card. "
+                         "8192 keeps 96%% of rows.")
     ap.add_argument("--vllm-url", default=None,
                     help="e.g. http://localhost:8002 to generate rollouts on the other GPU")
     args = ap.parse_args()
@@ -158,6 +163,26 @@ def main() -> None:
     rows = [json.loads(l) for l in Path(args.corpus).read_text().splitlines() if l.strip()]
     print(f"{len(rows)} merge-revision situations")
 
+    # Length filter. Prompt length is dominated by the DDL schema, which varies
+    # by two orders of magnitude across BIRD-train: median ~2.6k tokens but a
+    # tail past 21k. GRPO keeps num_generations sequences in flight per prompt,
+    # so the tail is what decides whether training fits in 16GB, not the median.
+    # Dropping rather than truncating: a truncated schema silently removes the
+    # table the candidates disagree about, which would teach the reviser to
+    # choose between two answers it can no longer check.
+    tok_probe = AutoTokenizer.from_pretrained(args.base_model)
+
+    def prompt_tokens(msgs) -> int:
+        text = tok_probe.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+        return len(tok_probe(text)["input_ids"])
+
+    before = len(rows)
+    rows = [r for r in rows if prompt_tokens(r["prompt"]) <= args.max_prompt_tokens]
+    dropped = before - len(rows)
+    if dropped:
+        print(f"dropped {dropped} rows over {args.max_prompt_tokens} prompt tokens "
+              f"({dropped/before:.0%}); {len(rows)} remain")
+
     data = Dataset.from_list([
         {"prompt": r["prompt"], "db_id": r["db_id"], "gold_sql": r["gold_sql"]}
         for r in rows
@@ -165,7 +190,7 @@ def main() -> None:
     split = data.train_test_split(test_size=args.eval_frac, seed=0)
     print(f"train {len(split['train'])}  eval {len(split['test'])}")
 
-    tok = AutoTokenizer.from_pretrained(args.base_model)
+    tok = tok_probe
 
     cfg = GRPOConfig(
         output_dir=args.out,
@@ -174,6 +199,7 @@ def main() -> None:
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         num_generations=args.num_generations,
+        max_prompt_length=args.max_prompt_tokens,
         max_completion_length=args.max_completion_tokens,
         temperature=0.8,          # match inference; rollouts must look like serving
         bf16=True,
