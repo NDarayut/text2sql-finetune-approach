@@ -1,4 +1,4 @@
-# Resume here — 2026-08-06 end of day
+# Resume here — 2026-08-07 end of day
 
 Written to be read cold. `docs/architecture.md` describes the system;
 `docs/experiments.md` is the full log. This file is only "where we stopped and
@@ -6,6 +6,96 @@ what to do next".
 
 Branch: `fix/refine-loop-and-oracle-instrumentation` (not merged to main).
 Nothing is running. Both GPUs are free.
+
+**Read section 0 first.** Sections 1-2 are still current. Section 3 is superseded
+by 3a/3b. Section 4 is superseded by section 0.
+
+---
+
+## 0. 2026-08-07: GRPO trained, no learning signal, A/B not yet run
+
+### The one thing to do next
+
+**Run the A/B with `out/grpo-reviser/checkpoint-100`.** Serve the 7B writer and
+the trained 3B reviser separately, run full dev with `--reviser-url` at the 3B,
+and compare to `eval/results/devfull_csc/` with **paired McNemar over all 1,534
+questions**. ~1.4h; the baseline arm already exists.
+
+Do this *before* any further hyperparameter work. It is the only instrument that
+measures the thing we care about (do we recover any of the 219 questions lost to
+selection), and unlike the training reward curve it is immune to the
+difficulty-confound described below.
+
+Expectation: small at best. 200 questions of LoRA training against the paper's
+~4,500-example full fine-tune is very little. But per their Table 2 an
+*untrained* reviser scores **below** plain self-consistency, and our
+`devfull_csc` baseline carries one -- so the A/B may show a handicap being
+removed even if little was learned.
+
+### What was done
+
+Both blockers from section 3 were resolved, and both were wrong as stated:
+
+1. **"Metrics do not fire" was never real.** `JsonlLogger` works. The smoke test
+   that "proved" otherwise never reached `logging_steps=5`.
+2. **"Use `--generation-batch-size 128`" was backwards** -- it is 1.8x *slower*
+   in colocate (59.9 vs 32.7 s/prompt, monotonic across 8/32/128). The original
+   benchmark measured standalone vLLM owning the card. See 3a.
+3. **bf16 over 4-bit QLoRA is a real 1.5x** (32.7 vs 47.8 s/it). Gradient
+   checkpointing must stay -- without it bf16 OOMs.
+4. GPU 0 and GPU 1 are equivalent (196.3 vs 198.6s, identical rewards).
+
+### Two training runs, neither showing learning
+
+| | v2 (kept) | aborted |
+|---|---|---|
+| dir | `out/grpo-reviser/` | `out/grpo-reviser-aborted-batch1/` |
+| config | 2 prompts/update, cosine+warmup 0.1 | 1 prompt/update, linear, no warmup |
+| stopped at | step 100 (200 questions), user's call | step 150, killed |
+| zero-gradient steps | **30%** | 39% |
+| entropy drift | -0.0099 | +0.0025 |
+| reward 1st->2nd half | 0.441 -> 0.358 (-1.93 sigma) | 0.429 -> 0.357 (-1.30 sigma) |
+
+The batch-size fix (grad_accum 8 -> 16, from CSC-SQL's effective batch) moved
+zero-gradient steps 39% -> 30%, the predicted direction, but 6/20 vs 13/33 is far
+from significant. **The diagnosis is unconfirmed.** Reward declined slightly in
+both runs.
+
+### Why the reward curve cannot settle this — a harness gap worth fixing
+
+**Every logged reward point covers a different set of questions**, and BIRD
+difficulty varies enormously. The series partly measures *which questions were
+drawn*, not *how good the policy is*. That is why 6-point "trends" kept appearing
+and evaporating.
+
+**No held-out evaluation ran during training.** `eval_dataset` is passed to
+`GRPOTrainer` but no `eval_strategy`/`eval_steps` is set on `GRPOConfig`, so the
+25 held-out rows were never scored. Fixing that is the single highest-value
+change to `training/grpo/train.py`: a fixed eval set scored every N steps gives a
+learning curve that is not confounded by question difficulty. Without it, a
+training run is not interpretable except through a full A/B.
+
+### For the next training run
+
+- **`--num-generations 6`** to match the paper. We use 8, i.e. 33% more compute
+  per prompt for no reason. ~4.7h -> ~3.5h for 500.
+- **Add `eval_strategy="steps"` + `eval_steps`** (above).
+- Keep: bf16, gradient checkpointing, `--generation-batch-size` at the default,
+  `--vllm-sleep --vllm-mem 0.45`, cosine + warmup 0.1, lr 1e-5.
+- Do **not** raise the learning rate to 1e-4. An earlier read of 1e-5 as "10x too
+  low for LoRA" was wrong; CSC-SQL uses 3e-6.
+
+### Artifacts
+
+| what | where | state |
+|---|---|---|
+| trained adapter | `out/grpo-reviser/checkpoint-100/` | 229MB, global_step 100, epoch 0.42 |
+| its metrics | `out/grpo-reviser/metrics.jsonl` | 20 logged points |
+| aborted run | `out/grpo-reviser-aborted-batch1/` | checkpoint-100 + metrics + log |
+| throughput probes | `out/grpo-{logcheck,bf16check2,genbatch*,gpu0-control}/` | disposable |
+
+`data/grpo/merge_revision_corpus.jsonl` (1,389 ex) and `eval/results/devfull_csc/`
+are unchanged and still must not be regenerated.
 
 ---
 
