@@ -64,7 +64,69 @@ execution and comparison all agree.
 
 ---
 
-## 3. Fine-tuning: works, but two things block a real run
+## 3. Fine-tuning: both blockers resolved 2026-08-07 — read 3a first
+
+> **2026-08-07 update. Section 3 below is superseded; keep it for the reasoning
+> trail, but take the numbers from 3a.** Blocker 1 was not real. Blocker 2's
+> proposed fix was backwards.
+
+### 3a. Measured 2026-08-07 (all on this corpus, 3B, colocate)
+
+**Blocker 1 does not exist.** `JsonlLogger` fires correctly:
+`[step 5] reward=0.330 reward_std=0.441 ...` printed and
+`out/grpo-logcheck/metrics.jsonl` written. The earlier smoke test simply never
+reached `logging_steps=5`. No code change was needed.
+
+**bf16 beats 4-bit QLoRA by 1.5x** — the suspicion in 3.2 was right:
+
+| config | s/it (= 1 prompt) |
+|---|---|
+| 4-bit QLoRA + grad checkpointing | 47.8 |
+| **bf16 + grad checkpointing** | **32.7** |
+| bf16, no grad checkpointing | OOM |
+
+bf16 needs `--no-quant --vllm-sleep --vllm-mem 0.45`: policy and vLLM each hold
+a bf16 copy (12.4GB of 16GB) before activations. **Gradient checkpointing must
+stay on** — removing it OOMs, and at lower `--vllm-mem` vLLM gets no cache blocks.
+
+**`--generation-batch-size 128` is 1.8x SLOWER, not faster. Do not use it.**
+
+| generation-batch | prompts in flight | s/prompt |
+|---|---|---|
+| **8** | **1** | **32.7** ← optimum |
+| 32 | 4 | 49.3 |
+| 128 | 16 | 59.9 |
+
+Monotonic and inverted from section 3's conclusion. That conclusion came from
+benchmarking standalone vLLM owning the whole card; sharing it at
+`--vllm-mem 0.45`, 128 sequences exceed the KV cache and vLLM preempts. The
+training steps slow too (43s vs 31s), so it is whole-step memory pressure, not
+just generation.
+
+**Why the premise was wrong**: steps that do *no* generation still cost ~27s, so
+the backward pass is ~83% of step time. Generation was never the bottleneck —
+section 3's other reading ("backward dominates at ~6.5s/completion") was the
+correct one, and the five-minute generation benchmark measured a component that
+barely matters in colocate. Faster training now requires cutting backward cost
+(`num_generations`, completion length), not generation concurrency.
+
+**GPU 0 and GPU 1 are equivalent** — 198.6s vs 196.3s on an identical 6-step run
+(1.2%), with byte-identical rewards (0.502, 0.000), which also re-confirms the
+reward path is deterministic. Device is not a variable worth controlling for.
+
+**Launch config and cost:**
+
+```
+CUDA_VISIBLE_DEVICES=0 VLLM_USE_FLASHINFER_SAMPLER=0 uv run python training/grpo/train.py \
+  --limit 500 --batch-size 1 --grad-accum 8 --num-generations 8 \
+  --generation-batch-size 8 --max-completion-tokens 1024 \
+  --vllm-colocate --no-quant --vllm-sleep --vllm-mem 0.45 \
+  --out out/grpo-reviser
+```
+
+At 32.7 s/prompt: full epoch (1,331) = **~12.1h**; `--limit 500` = **~4.5h**.
+
+### 3 (superseded). Fine-tuning: works, but two things block a real run
 
 The pipeline is **not broken**. The smoke test produced genuine learning signal:
 
@@ -144,8 +206,9 @@ the 4-bit baseline (~46s/it at batch 1 / generation-batch 8).
 - If not, cut the job rather than optimise further: `--limit 500` at ~5h still
   produces a testable adapter, and GRPO signal usually shows early.
 
-Whatever the size, keep `--generation-batch-size 128` — that win is measured and
-independent of everything else.
+~~Whatever the size, keep `--generation-batch-size 128`~~ — **retracted
+2026-08-07, see 3a.** It is 1.8x slower in colocate; keep the default 8. Steps 1
+and 2 are also done: metrics work, and bf16 is 1.5x over 4-bit.
 
 **Step 4 — the A/B, which is the point of all this.**
 
