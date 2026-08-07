@@ -126,6 +126,52 @@ CUDA_VISIBLE_DEVICES=0 VLLM_USE_FLASHINFER_SAMPLER=0 uv run python training/grpo
 
 At 32.7 s/prompt: full epoch (1,331) = **~12.1h**; `--limit 500` = **~4.5h**.
 
+### 3b. What CSC-SQL actually does (paper re-read 2026-08-07)
+
+Appendix B + §2. Ours matches on reward (`R_EX + 0.1*R_Format`, verified by gold
+scoring 1.1), corpus construction (top-2 voted groups + their executed rows off
+BIRD-**train**), top-k group size 2 (their Table 5 measures 2 as best), 8192/1024
+length caps, cosine schedule + warmup 0.1, and 1 epoch.
+
+Where we genuinely differ:
+
+| | CSC-SQL | us |
+|---|---|---|
+| optimization | **full fine-tune** | **LoRA r=32** |
+| completions/prompt | **6** | 8 (33% more compute for no reason) |
+| learning rate | 3e-6 | 1e-5 (higher is right for LoRA) |
+| training examples | ~4,500 est. (all of BIRD-train) | 500 of our 1,389 |
+| hardware | 4 x 80GB | 1 x RTX 4070 Ti SUPER 16GB |
+
+"Effective batch size of 12" is ambiguous: TRL counts *completions*, so with 6
+generations that is **2 prompts per update — what we now run**. The other reading
+(12 prompts = 72 completions) would put us 6x short. Unresolvable from the text.
+
+**The paper reports no training time or GPU-hours anywhere** -- Table 7 is
+inference cost only. Estimated hardware gap 20-40x (14-22x raw FLOPs/bandwidth,
+plus our gradient checkpointing, colocated vLLM, and 2-prompt batches). Our ~4.7h
+for 475 examples is ~8-15 min on their rig. Our runtime is not anomalous.
+
+**Next run: use `--num-generations 6`** to match the paper. Cuts ~25% of compute
+per prompt (~4.7h -> ~3.5h for 500). Not worth restarting a healthy run for.
+
+**Their Table 2 is the effect size to expect** (7B generator, G=8):
+
+| reviser | BIRD dev EX |
+|---|---|
+| none (plain SC) | 61.86 |
+| 3B **untrained** | **59.71** -- worse than no reviser at all |
+| 3B GRPO-trained | **63.86** |
+| 7B GRPO-trained | 63.93 |
+
+So (a) an untrained reviser is a *handicap*, which our `devfull_csc` baseline
+carries, and (b) a trained 3B matches a trained 7B. Expect ~+4 points.
+
+Appendix E shows what the trained reviser learns: it sides with the *minority*
+group when the evidence supports it (case 82), and diagnoses missing GROUP BY
+from duplicate rows in the returned output to emit a query neither candidate
+produced (case 232). Not reranking -- diagnosis from executed rows.
+
 ### 3 (superseded). Fine-tuning: works, but two things block a real run
 
 The pipeline is **not broken**. The smoke test produced genuine learning signal:
