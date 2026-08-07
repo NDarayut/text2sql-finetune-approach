@@ -201,7 +201,13 @@ def main() -> None:
     ap.add_argument("--num-generations", type=int, default=8,
                     help="GRPO group size; the advantage is computed within a group, "
                          "so this must be >1 or there is no gradient signal")
-    ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--lr", type=float, default=1e-5,
+                    help="CSC-SQL appendix B uses 3e-6, but full fine-tunes on "
+                         "4x80GB; LoRA tolerates/wants more than full FT.")
+    ap.add_argument("--lr-scheduler", default="cosine",
+                    help="CSC-SQL appendix B: cosine. transformers default is linear.")
+    ap.add_argument("--warmup-ratio", type=float, default=0.1,
+                    help="CSC-SQL appendix B: 0.1. transformers default is 0.0.")
     ap.add_argument("--batch-size", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-completion-tokens", type=int, default=768)
@@ -293,6 +299,11 @@ def main() -> None:
         gradient_accumulation_steps=args.grad_accum,
         generation_batch_size=args.generation_batch_size,
         learning_rate=args.lr,
+        # CSC-SQL appendix B trains its merge-revision model with a cosine
+        # schedule and a 0.1 warmup ratio; the transformers default is linear
+        # with no warmup, which starts at full LR on step 1.
+        lr_scheduler_type=args.lr_scheduler,
+        warmup_ratio=args.warmup_ratio,
         num_generations=args.num_generations,
         max_completion_length=args.max_completion_tokens,
         temperature=0.8,          # match inference; rollouts must look like serving
