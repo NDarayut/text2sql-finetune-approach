@@ -1,0 +1,1095 @@
+<title>Text-to-SQL: how the system works</title>
+
+<style>
+  :root {
+    --paper:   #F5F7F5;
+    --ink:     #151A19;
+    --muted:   #5E6B66;
+    --rule:    #D8DED9;
+    --panel:   #FFFFFF;
+    --mech:    #0F766E;
+    --judge:   #9A6210;
+    --mech-bg: #0F766E14;
+    --judge-bg:#9A621014;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Cascadia Code", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper:   #0E1211;
+      --ink:     #E7ECE9;
+      --muted:   #96A49E;
+      --rule:    #242D2A;
+      --panel:   #151B19;
+      --mech:    #45C3B5;
+      --judge:   #D9A445;
+      --mech-bg: #45C3B51F;
+      --judge-bg:#D9A4451F;
+    }
+  }
+  :root[data-theme="dark"] {
+    --paper:#0E1211; --ink:#E7ECE9; --muted:#96A49E; --rule:#242D2A;
+    --panel:#151B19; --mech:#45C3B5; --judge:#D9A445;
+    --mech-bg:#45C3B51F; --judge-bg:#D9A4451F;
+  }
+  :root[data-theme="light"] {
+    --paper:#F5F7F5; --ink:#151A19; --muted:#5E6B66; --rule:#D8DED9;
+    --panel:#FFFFFF; --mech:#0F766E; --judge:#9A6210;
+    --mech-bg:#0F766E14; --judge-bg:#9A621014;
+  }
+
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 60rem;
+    margin: 0 auto;
+    padding: 4rem 1.5rem 6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 3.5rem;
+  }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 0.9rem;
+  }
+  h1 {
+    font-family: var(--serif);
+    font-size: clamp(2.1rem, 5vw, 3.1rem);
+    line-height: 1.1;
+    font-weight: 600;
+    margin: 0 0 1rem;
+    text-wrap: balance;
+    letter-spacing: -0.01em;
+  }
+  h2 {
+    font-family: var(--serif);
+    font-size: clamp(1.4rem, 3vw, 1.85rem);
+    font-weight: 600;
+    line-height: 1.2;
+    margin: 0 0 0.4rem;
+    text-wrap: balance;
+  }
+  h3 {
+    font-family: var(--sans);
+    font-size: 0.95rem;
+    font-weight: 650;
+    margin: 0 0 0.35rem;
+  }
+  p { margin: 0 0 1rem; max-width: 65ch; }
+  p:last-child { margin-bottom: 0; }
+  .lede { font-size: 1.12rem; color: var(--muted); max-width: 62ch; }
+  section > .section-intro { margin-top: 0.75rem; }
+
+  code, .mono { font-family: var(--mono); font-size: 0.86em; }
+  code { background: var(--mech-bg); padding: 0.1em 0.34em; border-radius: 3px; }
+
+  /* ---- section numbering (this page IS a sequence now: pipeline, then the
+     story of why and how the reviser got trained, in the order it happened) */
+  .partlabel {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 0.5rem;
+  }
+  .partlabel b { color: var(--judge); }
+
+  /* ---- legend chips ---------------------------------------------------- */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 0.22rem 0.5rem;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+  .chip-mech  { color: var(--mech);  background: var(--mech-bg); }
+  .chip-judge { color: var(--judge); background: var(--judge-bg); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+  .legend { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+
+  /* ---- the spine ------------------------------------------------------- */
+  .spine { display: flex; flex-direction: column; gap: 0; margin-top: 1.75rem; }
+  .stage {
+    display: grid;
+    grid-template-columns: 3.25rem 1fr;
+    gap: 1.25rem;
+    padding: 1.15rem 0;
+    border-top: 1px solid var(--rule);
+    align-items: start;
+  }
+  .stage:last-child { border-bottom: 1px solid var(--rule); }
+  .stage-num {
+    font-family: var(--mono);
+    font-size: 1.5rem;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--rule);
+    padding-top: 0.15rem;
+  }
+  .stage[data-kind="mech"]  .stage-num { color: var(--mech); }
+  .stage[data-kind="judge"] .stage-num { color: var(--judge); }
+  .stage-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.6rem 0.8rem;
+    margin-bottom: 0.3rem;
+  }
+  .stage-name {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    font-weight: 600;
+  }
+  .stage p { font-size: 0.94rem; margin-bottom: 0.5rem; }
+  .stage .where {
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    color: var(--muted);
+  }
+
+  /* ---- figures --------------------------------------------------------- */
+  figure { margin: 0; }
+  .figframe {
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    padding: 1.5rem 1.25rem;
+    overflow-x: auto;
+  }
+  .figframe svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+  figcaption {
+    font-size: 0.86rem;
+    color: var(--muted);
+    margin-top: 0.85rem;
+    max-width: 62ch;
+  }
+
+  /* ---- panels & tables ------------------------------------------------- */
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    padding: 1.25rem 1.4rem;
+  }
+  .grid2 { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
+
+  .tablewrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 34rem; }
+  th, td { text-align: left; padding: 0.6rem 0.9rem 0.6rem 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  pre {
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    line-height: 1.55;
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    border-left: 2px solid var(--judge);
+    border-radius: 3px;
+    padding: 1rem 1.1rem;
+    overflow-x: auto;
+    margin: 0;
+  }
+  pre .cm { color: var(--muted); }
+
+  .callout {
+    border-left: 2px solid var(--mech);
+    padding: 0.15rem 0 0.15rem 1.1rem;
+  }
+  .callout p { font-size: 0.95rem; }
+
+  ul { margin: 0 0 1rem; padding-left: 1.15rem; max-width: 65ch; }
+  li { margin-bottom: 0.4rem; }
+  li:last-child { margin-bottom: 0; }
+
+  .steps { display: flex; flex-direction: column; gap: 1.5rem; margin-top: 1.5rem; }
+  .step { display: grid; grid-template-columns: auto 1fr; gap: 1rem; align-items: start; }
+  .step-tag {
+    font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--paper); background: var(--ink);
+    padding: 0.3rem 0.5rem; border-radius: 2px; white-space: nowrap; margin-top: 0.15rem;
+  }
+  .step-body { min-width: 0; }
+  .step-body > p:first-child { margin-top: 0; }
+  pre.plain { border-left-color: var(--mech); }
+  pre.win { border-left-color: var(--mech); }
+  pre.lose { border-left-color: var(--muted); }
+  .votes {
+    display: inline-block; font-family: var(--mono); font-size: 0.7rem;
+    letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted);
+    margin-bottom: 0.35rem;
+  }
+  .statrow { display: flex; flex-wrap: wrap; gap: 2rem; margin: 1.25rem 0 0.25rem; }
+  .stat { display: flex; flex-direction: column; gap: 0.15rem; }
+  .stat-n {
+    font-family: var(--mono); font-size: 1.75rem; font-variant-numeric: tabular-nums;
+    line-height: 1; color: var(--mech);
+  }
+  .stat-n.judge { color: var(--judge); }
+  .stat-l { font-size: 0.78rem; color: var(--muted); }
+  .warn {
+    border-left: 2px solid var(--judge); padding: 0.15rem 0 0.15rem 1.1rem;
+    margin-top: 1.25rem;
+  }
+  .foot {
+    border-top: 1px solid var(--rule);
+    padding-top: 1.25rem;
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
+  a { color: var(--mech); }
+  a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--mech); outline-offset: 2px; }
+
+  /* ---- corpus example cards --------------------------------------------- */
+  .exgrid { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); margin-top: 1.25rem; }
+  .excard {
+    background: var(--panel); border: 1px solid var(--rule); border-radius: 4px;
+    padding: 1.1rem 1.2rem; display: flex; flex-direction: column; gap: 0.7rem;
+  }
+  .exlabel {
+    font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.1em;
+    text-transform: uppercase; display: flex; align-items: baseline; gap: 0.5rem;
+  }
+  .exlabel .n { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+  .exlabel.match { color: var(--mech); }
+  .exlabel.fix   { color: var(--judge); }
+  .excard pre { font-size: 0.76rem; }
+
+  /* ---- training curve mini-table ---------------------------------------- */
+  .curve td, .curve th { padding: 0.45rem 1.1rem 0.45rem 0; }
+  .curve td.hl { color: var(--mech); font-weight: 600; }
+
+  @media (max-width: 34rem) {
+    .stage { grid-template-columns: 2.25rem 1fr; gap: 0.85rem; }
+    .stage-num { font-size: 1.2rem; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header>
+    <p class="eyebrow">Text-to-SQL · pipeline consolidated 6 Aug 2026 · reviser trained &amp; A/B'd 10 Aug 2026</p>
+    <h1>One path, two models, and the second one just got trained</h1>
+    <p class="lede">
+      A question and a database go in; SQL comes out. Five of six stages are
+      deterministic machinery. The one stage that asks a model to decide
+      anything forks across two separate models — a 7B that only ever
+      proposes, and a 3B that only ever discriminates between two proposals.
+      This page walks the pipeline once, then tells the second model's story:
+      why it needed training, why the obvious method for training it
+      (reinforcement learning) produced nothing, what worked instead, and
+      what the resulting A/B against the untrained system actually found.
+    </p>
+  </header>
+
+  <section>
+    <p class="partlabel">Part 1 — the pipeline</p>
+    <h2>Six stages, one of them a fork</h2>
+    <p class="section-intro">
+      The colour is not decoration. It marks the distinction the whole project turned on:
+      every intervention that improved this system replaced a model judgement with a
+      mechanism, and every intervention that asked a model to judge its own work
+      measured at or near zero.
+    </p>
+    <p class="legend">
+      <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+      <span class="chip chip-judge"><span class="dot"></span>Model judgement</span>
+    </p>
+
+    <div class="spine">
+      <div class="stage" data-kind="mech">
+        <div class="stage-num">1</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Introspect</span>
+            <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+          </div>
+          <p>Read the database itself: tables, columns, data types, primary and foreign keys, plus BIRD's shipped per-column descriptions. Cached per database, not per question.</p>
+          <p class="where">src/execution/schema_introspection.py</p>
+        </div>
+      </div>
+
+      <div class="stage" data-kind="mech">
+        <div class="stage-num">2</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Fit to budget</span>
+            <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+          </div>
+          <p>Render the full schema, count its tokens, compare to a 10,000-token budget. Fits? Hand over everything. Doesn't fit? Narrow by embedding retrieval plus deterministic key injection.</p>
+          <p>On BIRD this never fires — the largest database is 7,988 tokens. On Spider 1.0 it never fires either; the largest is 1,945. It exists for Spider 2.0-Snow, whose enterprise schemas fit no context at all. <strong>Schema linking's job here is fit, not accuracy</strong> — it never earned the latter in any measurement.</p>
+          <p class="where">src/writer/schema_budget.py</p>
+        </div>
+      </div>
+
+      <div class="stage" data-kind="mech">
+        <div class="stage-num">3</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Render DDL</span>
+            <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+          </div>
+          <p>Write the schema as real <code>CREATE TABLE</code> statements — types, <code>PRIMARY KEY</code>, <code>FOREIGN KEY</code>, descriptions as comments, up to three sample values per column from a bounded scan.</p>
+          <p>This one change was worth <strong>+7.9 points</strong>. The previous format rendered <code>- schools(CDSCode, District, …)</code> and threw away everything else that introspection had already collected. Qwen-Coder is pretrained on real SQL, so <code>CREATE TABLE</code> is in-distribution and a bullet list is not — and <code>FOREIGN KEY</code> lines state the join paths outright.</p>
+          <p class="where">src/writer/ddl_prompt.py</p>
+        </div>
+      </div>
+
+      <div class="stage" data-kind="judge">
+        <div class="stage-num">4</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Generate</span>
+            <span class="chip chip-judge"><span class="dot"></span>Model judgement</span>
+          </div>
+          <p>Sample eight candidates at temperature 0.8 from the <strong>7B writer</strong>, group them by what they actually return when executed, and — only if the groups disagree — send the top two to a merge-revision call on a <strong>separate 3B reviser</strong>. The writer only ever proposes; the reviser only ever discriminates between two things already on the table. Detailed in Parts 2–3 below.</p>
+          <p class="where">src/writer/ddl_writer.py::run_ddl_writer</p>
+        </div>
+      </div>
+
+      <div class="stage" data-kind="mech">
+        <div class="stage-num">5</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Repair</span>
+            <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+          </div>
+          <p>Fix identifiers in place rather than describing the problem back to the model: requote misquoted column names, resolve hallucinated table names against the real schema (<code>members</code> → <code>member</code>), unwrap string literals wrongly written as backticked identifiers. Only unambiguous matches are applied — a wrong rewrite turns a loud failure into a silently incorrect answer.</p>
+          <p class="where">src/repair/hallucination.py</p>
+        </div>
+      </div>
+
+      <div class="stage" data-kind="mech">
+        <div class="stage-num">6</div>
+        <div>
+          <div class="stage-head">
+            <span class="stage-name">Execute</span>
+            <span class="chip chip-mech"><span class="dot"></span>Deterministic</span>
+          </div>
+          <p>Run it, return it. No retry, no confirmation step, no second opinion.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What the model actually receives</h2>
+    <p class="section-intro">
+      Stages 1–3 are described above as pipeline steps; this is what they actually
+      produce, rendered word for word — not a paraphrase, the literal text that goes
+      over the wire to the writer for a real question. Getting from a raw
+      <code>.sqlite</code> file to this text is three deterministic reads, none of
+      which involve the model:
+    </p>
+    <ol style="max-width:65ch;margin-bottom:1.25rem">
+      <li><strong>Structure</strong> — <code>PRAGMA table_info</code> and
+        <code>PRAGMA foreign_key_list</code> per table give every column's name,
+        type, primary-key flag, and declared foreign keys. <code class="mono">src/execution/schema_introspection.py::introspect_sqlite</code></li>
+      <li><strong>Example values</strong> — for every column, <code>SELECT DISTINCT
+        col FROM (… LIMIT 50000) LIMIT 3</code>: three real values, not the first
+        three rows, so a categorical column's actual encoding shows up (<code>'F'</code>/<code>'V'</code>,
+        not a guess at <code>'Yes'</code>/<code>'No'</code>). The inner <code>LIMIT
+        50000</code> bounds the scan on large tables — this is what stalled a corpus
+        build on a 4.9GB table before it was added. <code class="mono">src/writer/ddl_prompt.py::collect_distinct_values</code></li>
+      <li><strong>Assembly</strong> — structure, values, and (where BIRD ships them)
+        column descriptions get woven into <code>CREATE TABLE</code> text, one block
+        per table, comments trailing each column. <code class="mono">src/writer/ddl_prompt.py::format_schema_ddl</code></li>
+    </ol>
+    <p>
+      All three are cached per database (<code class="mono">DDLSchemaCache</code>,
+      <code class="mono">src/writer/ddl_writer.py</code>) — paid once, not once per
+      question.
+    </p>
+
+    <p style="margin-top:1.5rem">
+      A real question against <code>student_club</code> (8 tables), below, with
+      nothing narrowed — the whole schema measures 2,763 tokens, under the 10,000
+      budget, so stage 2 hands it over whole. This is the complete request; nothing
+      here is trimmed for the page except that the box scrolls.
+    </p>
+
+    <p class="votes">System message</p>
+    <pre class="plain">You are an expert SQLite data analyst. Given a database schema and a question, you reason step by step and then write one correct SQLite query.</pre>
+
+    <p class="votes" style="margin-top:1rem">User message</p>
+    <pre class="plain" style="max-height:26rem;overflow-y:auto">Database schema:
+
+CREATE TABLE "event" (
+  "event_id" TEXT PRIMARY KEY, <span class="cm">-- event id; A unique identifier for the event; examples: 'rec0Si5cQ4rJRVzd6', 'rec0akZnLLpGUloLH'</span>
+  "event_name" TEXT, <span class="cm">-- event name; examples: 'March Meeting', 'Officers meeting - January'</span>
+  "event_date" TEXT, <span class="cm">-- event date; values: e.g. 2020-03-10T12:00:00; examples: '2020-03-10T12:00:00'</span>
+  "type" TEXT, <span class="cm">-- The kind of event, such as game, social, election; examples: 'Meeting', 'Election'</span>
+  "notes" TEXT, <span class="cm">-- A free text field for any notes about the event; examples: 'All active members can vote…'</span>
+  "location" TEXT, <span class="cm">-- Address where the event was held; examples: 'MU 215', 'Campus Soccer/Lacrosse stadium'</span>
+  "status" TEXT <span class="cm">-- values: Open/ Closed/ Planning; examples: 'Open', 'Planning', 'Closed'</span>
+);
+
+CREATE TABLE "major" (
+  "major_id" TEXT PRIMARY KEY, <span class="cm">-- major id; examples: 'rec06DF6vZ1CyPKpc', 'rec09LedkREyskCNv'</span>
+  "major_name" TEXT, <span class="cm">-- examples: 'Outdoor Product Design and Development', 'Agricultural Communication'</span>
+  "department" TEXT, <span class="cm">-- examples: 'School of Applied Sciences, Technology and Education'</span>
+  "college" TEXT <span class="cm">-- examples: 'College of Agriculture and Applied Sciences', 'College of Natural Resources'</span>
+);
+
+CREATE TABLE "zip_code" (
+  "zip_code" INTEGER PRIMARY KEY, <span class="cm">-- A five-digit US ZIP code; examples: 501, 544, 601</span>
+  "type" TEXT, <span class="cm">-- values: commonsense evidence: Standard / PO Box / Unique …</span>
+  "city" TEXT, <span class="cm">-- examples: 'Holtsville', 'Adjuntas', 'Aguada'</span>
+  "county" TEXT, <span class="cm">-- examples: 'Suffolk County', 'Adjuntas Municipio'</span>
+  "state" TEXT, <span class="cm">-- examples: 'New York', 'Puerto Rico', 'Massachusetts'</span>
+  "short_state" TEXT <span class="cm">-- examples: 'NY', 'PR', 'MA'</span>
+);
+
+CREATE TABLE "attendance" (
+  "link_to_event" TEXT PRIMARY KEY, <span class="cm">-- values: References the Event table; examples: 'rec2N69DMcrqN9PJC'</span>
+  "link_to_member" TEXT PRIMARY KEY, <span class="cm">-- values: References the Member table; examples: 'recD078PnS3x2doBe'</span>
+  FOREIGN KEY ("link_to_member") REFERENCES "member"("member_id"),
+  FOREIGN KEY ("link_to_event") REFERENCES "event"("event_id")
+);
+
+CREATE TABLE "budget" ( <span class="cm">-- 7 columns, omitted here for length — same shape as the rest</span>
+  …
+  FOREIGN KEY ("link_to_event") REFERENCES "event"("event_id")
+);
+
+CREATE TABLE "expense" (
+  …
+  FOREIGN KEY ("link_to_member") REFERENCES "member"("member_id"),
+  FOREIGN KEY ("link_to_budget") REFERENCES "budget"("budget_id")
+);
+
+CREATE TABLE "income" (
+  …
+  FOREIGN KEY ("link_to_member") REFERENCES "member"("member_id")
+);
+
+CREATE TABLE "member" (
+  "member_id" TEXT PRIMARY KEY, <span class="cm">-- unique id of member; examples: 'rec1x5zBFIqoOuPW8'</span>
+  "first_name" TEXT, <span class="cm">-- examples: 'Angela', 'Grant', 'Luisa'</span>
+  "last_name" TEXT, <span class="cm">-- values: commonsense evidence: full name is first_name + last_name …</span>
+  "email" TEXT, <span class="cm">-- examples: 'angela.sanders@lpu.edu'</span>
+  "position" TEXT, <span class="cm">-- examples: 'Member', 'Inactive', 'President'</span>
+  "t_shirt_size" TEXT, <span class="cm">-- examples: 'Medium', 'X-Large'</span>
+  "phone" TEXT, <span class="cm">-- examples: '(651) 928-4507', '403-555-1310'</span>
+  "zip" INTEGER, <span class="cm">-- the zip code of the member's hometown; examples: 55108, 29440</span>
+  "link_to_major" TEXT, <span class="cm">-- References the Major table; examples: 'recxK3MHQFbR9J5uO'</span>
+  FOREIGN KEY ("zip") REFERENCES "zip_code"("zip_code"),
+  FOREIGN KEY ("link_to_major") REFERENCES "major"("major_id")
+);
+
+Question: What's Angela Sanders's major?
+Hint: Angela Sanders is the full name; full name refers to first_name, last_name; major refers to major_name.
+
+Think through the problem step by step inside &lt;think&gt; &lt;/think&gt; tags: identify the tables and columns you need, the join path between them, and the filters and aggregation the question asks for. Then give the final SQLite query, and nothing else, inside &lt;answer&gt; &lt;/answer&gt; tags.
+
+&lt;think&gt;</pre>
+    <p style="margin-top:0.85rem">
+      Two details worth noticing in that last line. First, the <code>Hint</code> is
+      BIRD's <em>evidence</em> field, folded straight into the same user message —
+      Spider 1.0 ships no such field, so on that benchmark this line is simply
+      absent, not padded with a placeholder. Second, the message ends mid-tag, on a
+      bare <code>&lt;think&gt;</code> — a textual nudge, not something the model
+      continues in place. Generation starts a fresh assistant turn
+      (<code>add_generation_prompt=True</code>), so the completion has to open its
+      <em>own</em> <code>&lt;think&gt;</code> tag rather than resume writing after
+      the one already in the prompt; the model reliably does, and
+      <code class="mono">parse_think_answer</code> is written to cope on the
+      questions where it doesn't.
+    </p>
+    <p style="margin-top:0.85rem">
+      This is the complete prompt for one candidate. Stage 4 sends this eight times
+      at temperature 0.8, not once. And it is only ever the <em>first</em> prompt —
+      when the eight samples disagree, a second, different prompt goes to the
+      reviser (schema, question, and the two disagreeing candidates with their
+      returned rows) — shown in full in "What the model actually sees at the
+      revision step," below.
+    </p>
+    <div class="warn">
+      <p><strong>Narrowing changes this.</strong> When a schema doesn't fit the
+      10,000-token budget — never on BIRD or Spider 1.0, expected on Spider
+      2.0-Snow's enterprise schemas — stage 2 restricts <code>final_schema</code>
+      to a retrieved subset before rendering, and this user message contains only
+      those tables/columns instead of the whole database. The DDL block shrinks;
+      everything else about the prompt's shape is unchanged.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Inside stage 4</h2>
+    <p class="section-intro">
+      This is CSC-SQL's corrective self-consistency. The insight it rests on is that
+      the correct query is often <em>among</em> the samples but loses the majority
+      vote — so instead of trusting the vote, take the top two disagreeing answers
+      and make a model choose between them, with evidence.
+    </p>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 900 400" role="img" aria-label="Stage 4 flow: the 7B writer samples eight candidates, which are repaired and grouped by execution result; if all agree the answer returns after one model call, and if they disagree the top two groups are sent with their returned rows to a merge-revision call on a separate, now-trained 3B reviser, producing eight revisions that are voted on, costing two model calls total.">
+          <defs>
+            <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+            <marker id="ar-j" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--judge)"/>
+            </marker>
+          </defs>
+
+          <g font-family="ui-monospace, Menlo, monospace" font-size="12" fill="currentColor">
+
+            <!-- prompt -->
+            <rect x="10" y="150" width="112" height="52" rx="3" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <text x="66" y="171" text-anchor="middle">DDL +</text>
+            <text x="66" y="188" text-anchor="middle">question</text>
+
+            <line x1="122" y1="176" x2="176" y2="176" stroke="var(--judge)" stroke-width="1.5" marker-end="url(#ar-j)"/>
+
+            <!-- sample -->
+            <rect x="178" y="140" width="120" height="72" rx="3" fill="var(--judge-bg)" stroke="var(--judge)" stroke-width="1.5"/>
+            <text x="238" y="164" text-anchor="middle" fill="var(--judge)" font-weight="600">sample N=8</text>
+            <text x="238" y="182" text-anchor="middle" fill="var(--judge)">T = 0.8</text>
+            <text x="238" y="199" text-anchor="middle" fill="var(--judge)">1 call</text>
+            <text x="238" y="228" text-anchor="middle" font-size="10.5" fill="var(--muted)">7B writer</text>
+
+            <line x1="298" y1="176" x2="352" y2="176" stroke="currentColor" stroke-width="1.2" marker-end="url(#ar)"/>
+            <text x="325" y="167" text-anchor="middle" font-size="10.5" fill="var(--muted)">repair</text>
+
+            <!-- group -->
+            <rect x="354" y="140" width="126" height="72" rx="3" fill="none" stroke="var(--mech)" stroke-width="1.5"/>
+            <text x="417" y="164" text-anchor="middle" fill="var(--mech)" font-weight="600">execute +</text>
+            <text x="417" y="181" text-anchor="middle" fill="var(--mech)" font-weight="600">group</text>
+            <text x="417" y="199" text-anchor="middle" fill="var(--mech)" font-size="10.5">by rows returned</text>
+
+            <!-- fork lines -->
+            <path d="M 480 160 L 520 160 L 520 74 L 566 74" fill="none" stroke="currentColor" stroke-width="1.2" marker-end="url(#ar)"/>
+            <path d="M 480 192 L 520 192 L 520 286 L 566 286" fill="none" stroke="var(--judge)" stroke-width="1.5" marker-end="url(#ar-j)"/>
+
+            <text x="528" y="112" font-size="11" fill="var(--muted)">one group</text>
+            <text x="528" y="127" font-size="11" fill="var(--muted)">(all agree)</text>
+            <text x="528" y="245" font-size="11" fill="var(--muted)">two or more</text>
+            <text x="528" y="260" font-size="11" fill="var(--muted)">groups</text>
+
+            <!-- top path: return -->
+            <rect x="568" y="48" width="150" height="52" rx="3" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <text x="643" y="70" text-anchor="middle">return winner</text>
+            <text x="643" y="88" text-anchor="middle" font-size="10.5" fill="var(--muted)">total: 1 call</text>
+
+            <!-- bottom path: merge revision -->
+            <rect x="568" y="248" width="164" height="76" rx="3" fill="var(--judge-bg)" stroke="var(--judge)" stroke-width="1.5"/>
+            <text x="650" y="270" text-anchor="middle" fill="var(--judge)" font-weight="600">merge-revise</text>
+            <text x="650" y="288" text-anchor="middle" fill="var(--judge)" font-size="10.5">top 2 SQL + their rows</text>
+            <text x="650" y="305" text-anchor="middle" fill="var(--judge)" font-size="10.5">→ M=8, 1 call</text>
+            <text x="650" y="336" text-anchor="middle" font-size="10.5" fill="var(--muted)">3B reviser · SFT trained</text>
+
+            <line x1="732" y1="286" x2="772" y2="286" stroke="currentColor" stroke-width="1.2" marker-end="url(#ar)"/>
+
+            <rect x="774" y="248" width="116" height="76" rx="3" fill="none" stroke="var(--mech)" stroke-width="1.5"/>
+            <text x="832" y="278" text-anchor="middle" fill="var(--mech)" font-weight="600">vote</text>
+            <text x="832" y="298" text-anchor="middle" font-size="10.5" fill="var(--muted)">total: 2 calls</text>
+
+            <!-- guard rail note -->
+            <line x1="832" y1="248" x2="832" y2="205" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3"/>
+            <text x="832" y="196" text-anchor="middle" font-size="10.5" fill="var(--muted)">if every revision breaks,</text>
+            <text x="832" y="182" text-anchor="middle" font-size="10.5" fill="var(--muted)">keep the working leader</text>
+          </g>
+        </svg>
+      </div>
+      <figcaption>
+        Grouping is by <em>executed result</em>, not SQL text — the same equality the
+        benchmark scorer uses — so two differently-written queries returning identical
+        rows reinforce each other instead of splitting the vote. Repair runs on every
+        sample <em>before</em> grouping; otherwise a query the repair layer would have
+        fixed counts as non-executing, forms no group, and silently loses its ballot.
+        The two model calls are never the same model: sampling is the 7B writer's job
+        end to end, and every merge-revision call — the system's only discrimination
+        step — goes to the 3B reviser, served separately.
+      </figcaption>
+    </figure>
+
+    <div class="callout" style="margin-top:1.75rem">
+      <p><strong>The branch is self-measuring.</strong> The method only helps when the samples disagree — if all eight land in one group, revision never runs and this is exactly the old single-call system at eight times the compute. Every run counts how often that happens.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Does the branch actually fire? Now answered on all 1,534 questions</h2>
+    <p class="section-intro">
+      This was the open risk when the method was adopted, and the first version of this
+      page could only answer it on the opening 26 questions of a run in flight, all from
+      one database. The full dev set has since finished twice — once for the untrained
+      system, once for the trained reviser — so this is now a real number, not a preview.
+    </p>
+
+    <div class="statrow">
+      <div class="stat"><span class="stat-n">41%</span><span class="stat-l">unanimous → returned<br>in 1 call, EX 70.1%</span></div>
+      <div class="stat"><span class="stat-n judge">59%</span><span class="stat-l">disagreed → revision<br>ran, EX 43.8%</span></div>
+      <div class="stat"><span class="stat-n">55%</span><span class="stat-l">of revisions changed<br>the pre-revision leader</span></div>
+      <div class="stat"><span class="stat-n">1.59</span><span class="stat-l">average model<br>calls per question</span></div>
+    </div>
+
+    <div class="callout" style="margin-top:1.25rem">
+      <p><strong>Read the 70.1% vs 43.8% split correctly.</strong> This is not revision making things worse — it is revision firing on the questions that were already harder. Samples agree easily on easy questions and disagree on hard ones, so the two branches are different populations by construction, not an A/B of "with vs without revision" on the same difficulty mix. What the 59% figure actually says: on well over half of BIRD dev, the eight samples are not a settled vote — something downstream has to pick a winner, and until this week that something was an untrained model.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Why this isn't the thing that already failed</h2>
+    <p class="section-intro">
+      An earlier version of this system had a retry loop that showed the model its own
+      failed query and asked for a fix. It converted at <strong>zero percent</strong>,
+      measured three separate times. Merge-revision looks superficially similar and is
+      mechanically the opposite: what changes is what goes <em>into</em> the model.
+    </p>
+
+    <figure>
+      <div class="figframe">
+        <svg viewBox="0 0 860 236" role="img" aria-label="Comparison: the retired REFINE loop fed the model its own rejected SQL and an error string, a closed loop that converted at zero percent. Merge-revision instead feeds two independently sampled queries together with the rows each returned, making it a discrimination task with external evidence.">
+          <defs>
+            <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+            </marker>
+          </defs>
+          <g font-family="ui-monospace, Menlo, monospace" font-size="12" fill="currentColor">
+
+            <text x="14" y="22" font-size="11" fill="var(--muted)" letter-spacing="1.4">RETIRED — REFINE</text>
+            <line x1="14" y1="32" x2="404" y2="32" stroke="var(--rule)" stroke-width="1"/>
+
+            <rect x="14" y="52" width="150" height="58" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="89" y="76" text-anchor="middle" fill="var(--muted)">its own</text>
+            <text x="89" y="94" text-anchor="middle" fill="var(--muted)">rejected SQL</text>
+
+            <line x1="164" y1="81" x2="222" y2="81" stroke="var(--muted)" stroke-width="1.2" marker-end="url(#ar2)"/>
+
+            <rect x="224" y="52" width="150" height="58" rx="3" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="299" y="76" text-anchor="middle" fill="var(--muted)">model</text>
+            <text x="299" y="94" text-anchor="middle" fill="var(--muted)">"try again"</text>
+
+            <path d="M 299 110 L 299 132 L 89 132 L 89 112" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ar2)"/>
+            <text x="194" y="150" text-anchor="middle" font-size="10.5" fill="var(--muted)">closed loop: the input is the model's</text>
+            <text x="194" y="165" text-anchor="middle" font-size="10.5" fill="var(--muted)">own opinion of its own output</text>
+            <text x="194" y="192" text-anchor="middle" font-size="13" fill="var(--muted)" font-weight="600">0% conversion, 3 separate measurements</text>
+
+            <line x1="430" y1="14" x2="430" y2="216" stroke="var(--rule)" stroke-width="1"/>
+
+            <text x="456" y="22" font-size="11" fill="var(--judge)" letter-spacing="1.4">IN USE — MERGE-REVISION</text>
+            <line x1="456" y1="32" x2="846" y2="32" stroke="var(--rule)" stroke-width="1"/>
+
+            <rect x="456" y="44" width="164" height="34" rx="3" fill="none" stroke="var(--mech)" stroke-width="1.4"/>
+            <text x="538" y="65" text-anchor="middle" fill="var(--mech)" font-size="11">query A + rows it returned</text>
+
+            <rect x="456" y="86" width="164" height="34" rx="3" fill="none" stroke="var(--mech)" stroke-width="1.4"/>
+            <text x="538" y="107" text-anchor="middle" fill="var(--mech)" font-size="11">query B + rows it returned</text>
+
+            <path d="M 620 61 L 654 61 L 654 82" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <path d="M 620 103 L 654 103 L 654 82" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <line x1="654" y1="82" x2="692" y2="82" stroke="currentColor" stroke-width="1.2" marker-end="url(#ar2)"/>
+
+            <rect x="694" y="52" width="152" height="58" rx="3" fill="var(--judge-bg)" stroke="var(--judge)" stroke-width="1.5"/>
+            <text x="770" y="76" text-anchor="middle" fill="var(--judge)">"which does the</text>
+            <text x="770" y="94" text-anchor="middle" fill="var(--judge)">question ask for?"</text>
+
+            <text x="650" y="150" text-anchor="middle" font-size="10.5" fill="var(--muted)">open: two independent candidates and the</text>
+            <text x="650" y="165" text-anchor="middle" font-size="10.5" fill="var(--muted)">deterministic evidence of what each one did</text>
+            <text x="650" y="192" text-anchor="middle" font-size="13" fill="var(--judge)" font-weight="600">discrimination, not self-assessment</text>
+          </g>
+        </svg>
+      </div>
+      <figcaption>
+        REFINE asked the model to grade its own homework, which at 7B carries no
+        information — shown its own rejected query and told not to repeat it, the model
+        repeated it 26 times out of 44. Merge-revision hands over two answers that
+        genuinely differ plus the rows each produced, and asks which one the question
+        was after. Different input, different task — and, as of this week, a different
+        model doing the judging, one trained specifically for this discrimination.
+      </figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>What the model actually sees at the revision step</h2>
+    <p class="section-intro">The vote counts are included deliberately — the model should know which answer sampling favoured — but it is never told to prefer the leader, because the entire reason the stage exists is that the leader is sometimes wrong. This exact template is also the reviser's training prompt, byte for byte — Part 3 below.</p>
+    <pre><span class="cm">Database schema:
+  CREATE TABLE frpm ( … FOREIGN KEY (CDSCode) REFERENCES schools(CDSCode) )
+  CREATE TABLE schools ( … )
+
+Question: What is the highest eligible free rate for K-12 students in Alameda County?</span>
+
+Two different SQL queries were written for this question. They return
+different results, so at most one of them is right:
+
+Candidate 1 (5 vote(s)):
+  SQL: SELECT MAX(`Free Meal Count (K-12)`) FROM frpm
+  columns: MAX(`Free Meal Count (K-12)`)
+  1 row(s) returned:
+    (5271.0,)
+
+Candidate 2 (3 vote(s)):
+  SQL: SELECT MAX(T1.`Free Meal Count (K-12)` / T1.`Enrollment (K-12)`)
+       FROM frpm AS T1 INNER JOIN schools AS T2 ON T1.CDSCode = T2.CDSCode
+       WHERE T2.County = 'Alameda'
+  columns: MAX(...)
+  1 row(s) returned:
+    (1.0,)
+
+<span class="cm">Compare the two candidates against the question and against the rows each
+one actually returned … Reason inside &lt;think&gt; tags, then give the single
+correct SQLite query inside &lt;answer&gt; tags.</span></pre>
+  </section>
+
+
+  <section>
+    <h2>One question, end to end</h2>
+    <p class="section-intro">
+      A real question from BIRD dev, traced through the running system on 6 Aug — before
+      the reviser split off onto its own model, so at this point in the trace the merge-
+      revision call below was still answered by the 7B itself. The mechanism is identical
+      either way; only which model answers it has since changed.
+    </p>
+
+    <div class="steps">
+
+      <div class="step">
+        <div class="step-tag">In</div>
+        <div class="step-body">
+          <p style="margin-bottom:0.4rem"><em>"Among the schools with the SAT test takers of over 500, please list the schools that are magnet schools or offer a magnet program."</em></p>
+          <p class="where mono" style="color:var(--muted);font-size:0.78rem">database: california_schools &middot; no evidence hint supplied</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-tag">Stage 2–3</div>
+        <div class="step-body">
+          <p>The whole schema measures <strong>3,904 tokens</strong>, comfortably under the 10,000 budget, so nothing is narrowed — trace tag <code>schema:full:3904tok</code>. It is rendered as DDL. One table of the three, abridged:</p>
+<pre class="plain">CREATE TABLE "satscores" (
+  "cds" TEXT PRIMARY KEY, <span class="cm">-- California Department Schools; examples: '10101080000000', '10101080109991'</span>
+  "sname" TEXT, <span class="cm">-- school name; examples: 'FAME Public Charter', 'Envision Academy for Arts &amp; Technology'</span>
+  "NumTstTakr" INTEGER, <span class="cm">-- Number of Test Takers in this school; examples: 88, 17, 71</span>
+  "AvgScrMath" INTEGER <span class="cm">-- average scores in Math; examples: 418, 546, 387</span>
+);</pre>
+          <p style="margin-top:0.85rem">Three things in that fragment do work the retired five-stage loop used to do by hand: the <code>PRIMARY KEY</code> marker, the human description of each column, and real sample values so the model doesn't invent literal formats.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-tag">Stage 4a</div>
+        <div class="step-body">
+          <p>Eight samples drawn. All eight parse and execute; grouped by returned rows they collapse into <strong>two</strong> distinct answers — trace tag <code>csc:sampled8/8:groups2:[7, 1]</code>. A 7-to-1 split, so plain majority voting would simply take the seven and stop.</p>
+          <p class="votes">Group 1 — 7 votes</p>
+<pre class="lose">SELECT DISTINCT s.School FROM satscores sat
+JOIN schools s ON sat.cds = s.CDSCode
+WHERE sat.NumTstTakr &gt; 500 AND (s.Magnet = 1 OR ...)</pre>
+          <p class="votes" style="margin-top:0.9rem">Group 2 — 1 vote</p>
+<pre class="lose">SELECT DISTINCT T1.sname FROM satscores AS T1
+INNER JOIN schools AS T2 ON T1.cds = T2.CDSCode
+WHERE T1.NumTstTakr &gt; 500 ...</pre>
+          <p style="margin-top:0.85rem">Note the disagreement is not cosmetic — one returns <code>School</code> from the schools table, the other returns <code>sname</code> from satscores. Different columns, different rows, so they land in different groups.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-tag">Stage 4b</div>
+        <div class="step-body">
+          <p>Because the groups disagree, both queries go to the merge-revision call <em>together with the rows each returned</em>. Eight revisions come back, and the vote over them lands 7-to-1 on an answer that differs from the pre-revision leader — <code>csc:revised:7/8:changed_answer</code>.</p>
+          <p class="votes">Final answer — revision changed it, and this one is correct</p>
+<pre class="win">SELECT DISTINCT s.School FROM satscores sat
+JOIN schools s ON sat.cds = s.CDSCode
+WHERE sat.NumTstTakr &gt; 500 AND s.Magnet = 1</pre>
+          <p style="margin-top:0.85rem">Gold, for comparison — different aliases and join keyword, same result set, so it scores as correct:</p>
+<pre class="plain">SELECT T2.School FROM satscores AS T1
+INNER JOIN schools AS T2 ON T1.cds = T2.CDSCode
+WHERE T2.Magnet = 1 AND T1.NumTstTakr &gt; 500</pre>
+          <p style="margin-top:0.85rem">Across the whole question the system saw <strong>9 distinct candidate queries</strong> and made <strong>2 model calls</strong>.</p>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <section>
+    <h2>What repair actually catches</h2>
+    <p class="section-intro">
+      Stage 5 is unglamorous and fires constantly. BIRD's column names contain spaces,
+      percent signs and parentheses, so the model routinely quotes them as string
+      literals — which SQLite accepts, then silently compares a column to itself.
+      These are real trace lines from the run:
+    </p>
+<pre class="plain">requoted:['Free Meal Count (K-12)', 'Enrollment (K-12)', 'County Name']
+requoted:['Percent (%) Eligible Free (Ages 5-17)']
+autofixed:['SchoolType-&gt;School Type']</pre>
+    <p style="margin-top:1rem">
+      The last line is the table/column resolver: the model wrote <code>SchoolType</code>,
+      the schema says <code>School Type</code>, and a plural-insensitive token match
+      resolves it unambiguously. Where no unambiguous match exists the query is left
+      broken on purpose — a wrong rewrite converts a loud failure into a silently
+      incorrect answer, which is worse.
+    </p>
+    <div class="warn">
+      <p><strong>Open question from this data.</strong> Both repair passes fire on nearly every question — 74 <code>requoted</code> and 74 <code>autofixed</code> events across 26 questions. That rate is worth auditing: it may be two passes correctly handling a genuinely messy schema, or it may be the two passes partially undoing each other. Not yet investigated.</p>
+    </div>
+  </section>
+
+  <section>
+    <p class="partlabel">Part 2 — <b>why</b> the reviser needed training</p>
+    <h2>Selection, not generation, is the constraint</h2>
+    <p class="section-intro">
+      Every number above comes from the full 1,534-question dev set, run twice — once
+      before the reviser existed as its own model, once after. The first of those two
+      runs is what changed the plan.
+    </p>
+    <div class="statrow">
+      <div class="stat"><span class="stat-n">54.6%</span><span class="stat-l">execution accuracy,<br>untrained system</span></div>
+      <div class="stat"><span class="stat-n">68.8%</span><span class="stat-l">oracle — best of the<br>candidates already generated</span></div>
+      <div class="stat"><span class="stat-n judge">219</span><span class="stat-l">questions where a correct<br>candidate was discarded</span></div>
+    </div>
+    <p style="margin-top:1.25rem">
+      Read those together: a correct query sits somewhere in the eight-sample candidate
+      set on <strong>68.8%</strong> of questions, but the system only lands on the right
+      one <strong>54.6%</strong> of the time. On <strong>219 questions</strong> the right
+      answer was generated and then thrown away. Every earlier, smaller-sample run on this
+      project had measured that number at <em>zero</em> — the finding that "nothing is lost
+      to selection" was true at n=44, and false at n=1,534. It only shows up at scale,
+      because it requires enough disagreeing questions for the discard rate to be visible
+      above noise.
+    </p>
+    <p>
+      <strong>That reframes what the pipeline needs.</strong> Generation was never the
+      constraint here — the writer's candidate pool already contains the answer most of the
+      time. The one step in the whole pipeline still done by a model with zero task-specific
+      training is the one deciding which candidate survives.
+    </p>
+  </section>
+
+  <section>
+    <p class="partlabel">Part 3 — training the reviser</p>
+    <h2>RL first, because the task looked like RL's shape</h2>
+    <p class="section-intro">
+      The reviser's job — given two SQL queries and the rows each returned, pick or write
+      the right one — has no gold <em>revision</em> to imitate. Nobody writes "here is how
+      you reconcile these two candidates" text; there is only a checkable outcome (did the
+      chosen query execute to the right rows), which is the shape GRPO is built for. CSC-SQL's
+      own paper post-trains its reviser this way, so this was also matching the source method,
+      not inventing a new one.
+    </p>
+    <div class="grid2" style="margin-top:1rem">
+      <div class="panel">
+        <h3>The corpus</h3>
+        <p style="font-size:0.93rem">1,389 real disagreements, mined from BIRD-<em>train</em> (68 databases, zero overlap with the 11 dev databases): sample 8 candidates, keep questions where they split into groups, record the top two groups plus the gold SQL that lets a reward function score any revision.</p>
+      </div>
+      <div class="panel">
+        <h3>The reward</h3>
+        <p style="font-size:0.93rem"><code>R = R_EX + 0.1·R_format</code> — 1 if the chosen query's execution result matches gold's, plus a small well-formedness bonus so the term never competes with correctness.</p>
+      </div>
+    </div>
+    <p style="margin-top:1.25rem">
+      Two training runs. Neither showed a real learning signal — reward drifted slightly
+      <em>down</em> across both, and the fraction of update steps with literally zero
+      gradient sat at 30–39%. The obvious diagnostic — the reward curve itself — turned out
+      to be close to useless: every logged point covers a different batch of questions, and
+      BIRD's difficulty varies enormously between them, so six-point "trends" kept appearing
+      and dissolving as an artifact of which questions happened to be sampled, not of policy
+      quality. A batch-size fix moved zero-gradient steps from 39% to 30% — the right
+      direction, far short of significant.
+    </p>
+    <div class="warn">
+      <p><strong>Two runs is not proof RL can't work here</strong> — 200–350 questions of GRPO against the paper's ~4,500-example fine-tune is a small budget, and the eval-during-training gap (no held-out score was ever logged mid-run) means a slower, real learning curve could have been invisible. But it is a fair diagnosis of what two real attempts, at the compute available, actually produced: nothing usable.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>What worked instead: the corpus already had the answer</h2>
+    <p class="section-intro">
+      The GRPO corpus stores <code>gold_sql</code> on every row — used only to score a
+      completion, never to train on directly, because the stated premise was "there is no
+      revision to imitate." That premise conflates two things: there is no human-written
+      <em>revision</em>, but there is a correct final <em>answer</em>, and that is exactly
+      what supervised fine-tuning needs. So the same 1,389 rows were reframed as SFT
+      targets instead of reward-function inputs — no new generation, no new questions,
+      just a different use of data already on disk.
+    </p>
+    <p>
+      The construction is deterministic, not model-judged: execute the gold query and both
+      candidates for real, against the actual database, using the identical execution-result
+      comparison the GRPO reward already used (imported, not reimplemented). If a
+      candidate's result matches gold's, the target is that candidate's SQL, <em>unchanged</em>
+      — reusing something the writer already produced and executed correctly, rather than
+      imitating gold's possibly different style. Otherwise the target is gold's SQL as a
+      correction. 1,326 examples survived length filtering (max 8,192 prompt tokens, matching
+      the GRPO budget) and gold executing at all.
+    </p>
+
+    <div class="exgrid">
+      <div class="excard">
+        <div class="exlabel match"><span class="dot"></span><span class="n">873</span>&nbsp;kept a candidate unchanged &middot; 66%</div>
+        <p style="font-size:0.85rem;margin:0">One candidate's rows already matched gold. The target reuses it verbatim:</p>
+<pre>&lt;think&gt;
+Candidate 1's result matches what the question
+asks for; Candidate 2's does not. Keeping
+Candidate 1 unchanged.
+&lt;/think&gt;
+
+&lt;answer&gt;
+SELECT T1.first_name, T1.last_name FROM actor AS T1
+JOIN film_actor AS T2 ON T1.actor_id = T2.actor_id
+JOIN film AS T3 ON T2.film_id = T3.film_id
+ORDER BY T3.rental_rate DESC LIMIT 1
+&lt;/answer&gt;</pre>
+      </div>
+      <div class="excard">
+        <div class="exlabel fix"><span class="dot"></span><span class="n">453</span>&nbsp;wrote a correction &middot; 34%</div>
+        <p style="font-size:0.85rem;margin:0">Both candidates were wrong — one had a broken filter, the other just deduped the same wrong rows. The target is gold:</p>
+<pre>&lt;think&gt;
+Neither candidate's result set matches what the
+question asks for -- checking the join path,
+filters, and aggregation and writing a corrected
+query.
+&lt;/think&gt;
+
+&lt;answer&gt;
+SELECT T.publisher_name FROM ( SELECT DISTINCT
+T5.publisher_name FROM region AS T1 INNER JOIN
+region_sales AS T2 ON T1.id = T2.region_id ...
+WHERE T1.region_name = 'North America' AND
+T2.num_sales * 100000 &lt; 10000 LIMIT 5 ) t
+&lt;/answer&gt;</pre>
+      </div>
+    </div>
+
+    <p style="margin-top:1.25rem">
+      The <code>&lt;think&gt;</code> block is a short templated note, not synthesized
+      reasoning — there is no gold reasoning trace to imitate, and GRPO's own reward never
+      scored <code>&lt;think&gt;</code> content either, only whether the tags were
+      well-formed. Both training and inference use the identical prompt template shown in
+      the "what the model sees" panel above, so the reviser trains on exactly the input
+      shape it's served at inference.
+    </p>
+
+    <div class="tablewrap" style="margin-top:1.5rem">
+      <table class="curve">
+        <thead><tr><th>epoch</th><th>eval loss</th><th>token accuracy</th></tr></thead>
+        <tbody>
+          <tr><td class="num">0.25</td><td class="num">0.119</td><td class="num">0.960</td></tr>
+          <tr><td class="num">0.49</td><td class="num">0.069</td><td class="num">0.977</td></tr>
+          <tr><td class="num">1.00</td><td class="num">0.062</td><td class="num">0.973</td></tr>
+          <tr><td class="num">1.47</td><td class="num">0.061</td><td class="num">0.976</td></tr>
+          <tr><td class="num hl">2.00</td><td class="num hl">0.061</td><td class="num hl">0.977</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top:0.75rem">
+      QLoRA, rank 32, 2 epochs, ~1 hour on one 16GB card. Drops fast in the first half-epoch,
+      plateaus cleanly, no divergence — a normal, healthy SFT curve, and a genuinely
+      different shape from either GRPO run's flat-to-declining reward. That difference in
+      curve shape is suggestive, not dispositive; whether it converts to any actual gain
+      on the 219 discarded questions is what Part 4 tests.
+    </p>
+  </section>
+
+  <section>
+    <p class="partlabel">Part 4 — the result</p>
+    <h2>The A/B, full dev, paired on all 1,534 questions</h2>
+    <p class="section-intro">
+      Same 7B writer, same 1,534 questions, same everything except who answers the
+      merge-revision call: the untrained system (writer serving both roles, the Part 2
+      baseline) against the trained 3B reviser. Paired McNemar over the full set, not a
+      sample — the first properly powered comparison in this project, after SFT on the
+      writer landed at p=0.096 on n=88 and an earlier CSC-vs-plain comparison at p=0.18.
+    </p>
+
+    <div class="statrow">
+      <div class="stat"><span class="stat-n">54.6%</span><span class="stat-l">untrained system<br>(837/1,534)</span></div>
+      <div class="stat"><span class="stat-n">56.1%</span><span class="stat-l">trained reviser<br>(861/1,534)</span></div>
+      <div class="stat"><span class="stat-n">+1.6<span style="font-size:1rem">pp</span></span><span class="stat-l">absolute gain,<br>+2.9% relative</span></div>
+      <div class="stat"><span class="stat-n judge">p = 0.149</span><span class="stat-l">McNemar exact,<br>not significant</span></div>
+    </div>
+
+    <p style="margin-top:1.25rem">
+      Discordant questions: <strong>139</strong> flipped from wrong to right, <strong>115</strong> flipped
+      from right to wrong — a real net positive, and the training curve's clean convergence
+      versus GRPO's flat reward is at least consistent with this being a genuine, if small,
+      effect rather than noise. But at 254 discordant pairs, <strong>p = 0.149 does not clear
+      significance</strong>. This is the third training intervention in this project to land in
+      almost exactly this spot: the writer's own SFT scored p = 0.096 on n=88, and an earlier
+      CSC-vs-plain-sampling comparison landed at p = 0.18. Directionally positive, individually
+      inconclusive, three times running.
+    </p>
+    <p>
+      Inside the branch the reviser actually touches, the picture is the same shape: revised
+      questions scored 43.8% EX under the untrained system and <strong>46.0%</strong> under the
+      trained one — a +2.2pp move confined to exactly the subset the reviser can affect, which is
+      the right place for a real effect to show up, and the wrong size to call proven.
+    </p>
+    <div class="callout" style="margin-top:1.25rem">
+      <p><strong>What this does and doesn't establish.</strong> It does not establish that GRPO
+      is the wrong tool in general — 200–350 questions of policy-gradient training against a
+      reward function is a small budget by any standard, and the two runs here may simply not
+      have run long enough to move past noise. It does establish that reframing the same corpus
+      as direct supervision was cheap (~1 hour, no reward function, no rollout generation) and
+      produced a real, measured, better-than-nothing result where reinforcement learning
+      produced none. 200 questions of LoRA SFT against a 3B is not a lot of training data either
+      — more of it, or a second epoch pass on a larger reformulated corpus, is the natural next
+      lever, now that there's a clean baseline to move from.</p>
+    </div>
+
+  </section>
+
+  <section>
+    <h2>What was taken out, and what retired it</h2>
+    <p class="section-intro">
+      An earlier design ran a five-stage agentic loop plus a retry loop — about 7.3 model
+      calls per question. It scored exactly the same as a single well-formatted prompt.
+      Roughly 1,100 lines were deleted; each row below is a measurement, not a preference.
+    </p>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th scope="col">Removed</th><th scope="col">What the measurement said</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Hypothesis-verification orchestrator</strong><br><span class="mono" style="color:var(--muted)">5 stages, schema linking</span></td><td>69% of all pipeline compute. Never beat simply handing over the plain schema. Its main output — the foreign-key join graph — is now stated outright by the DDL.</td></tr>
+          <tr><td><strong>REFINE retry loop</strong></td><td>0% conversion across base, post-prompt-fix and post-fine-tune runs.</td></tr>
+          <tr><td><strong>CONFIRM stage</strong></td><td>Scored an identical set of 14 questions with it and without it, at 21% more calls and 38% more latency.</td></tr>
+          <tr><td><strong>EXPLORE stage</strong></td><td>Was optional and therefore dead — the model took the opt-out 44 times out of 44. Forced on, worth one question. DDL now carries sample values, which plausibly subsumes it.</td></tr>
+          <tr><td><strong>Plain majority voting</strong></td><td>Three samples at T=0.6 scored <em>below</em> single-shot; 23 of 42 questions were unanimous with only 7 correct. Voting alone assumes independent random errors — these errors are systematic. This is why sampling only returned alongside <em>merge-revision</em>, not on its own.</td></tr>
+          <tr><td><strong>Recall safety net</strong></td><td>Raised schema recall, lowered accuracy at every width tested.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <p class="foot">
+    Writer: Qwen2.5-Coder-7B-Instruct (4-bit AWQ). Reviser: Qwen2.5-Coder-3B-Instruct,
+    QLoRA SFT adapter over bf16 weights. Both run locally via vLLM on 16GB cards; no API
+    dependency anywhere in the system. Stage 4 follows CSC-SQL (arXiv:2505.13271); its
+    reinforcement-learning recipe was attempted for the reviser and produced no measurable
+    learning — see Part 3.
+  </p>
+
+</div>

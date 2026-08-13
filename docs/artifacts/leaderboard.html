@@ -1,0 +1,550 @@
+<title>Text-to-SQL — internal leaderboard</title>
+<meta name="description" content="BIRD dev, Spider 1.0 dev, and Spider 2.0-Lite (local subset), every run ranked in table form.">
+
+<style>
+  :root {
+    --surface:  #F6F7F9;
+    --panel:    #FFFFFF;
+    --panel-in: #FBFBFC;
+    --ink:      #10151C;
+    --muted:    #5B6672;
+    --faint:    #88919C;
+    --rule:     #E0E4E9;
+    --rule-2:   #EAEDF1;
+
+    --bird:     #C9821E;
+    --bird-bg:  #C9821E14;
+    --spider:   #1B9AAE;
+    --spider-bg:#1B9AAE14;
+    --spider2:    #A472D6;
+    --spider2-bg: #A472D614;
+
+    --good:     #1F8F55;
+    --good-bg:  #1F8F5514;
+
+    --shadow: 0 1px 2px rgba(16,21,28,0.04), 0 1px 14px rgba(16,21,28,0.04);
+
+    --display: ui-sans-serif, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Cascadia Code", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --surface:  #0B0E13;
+      --panel:    #12171E;
+      --panel-in: #161C24;
+      --ink:      #E8ECF1;
+      --muted:    #8B96A3;
+      --faint:    #626D7A;
+      --rule:     #232B34;
+      --rule-2:   #1B222A;
+      --bird-bg:  #C9821E1F;
+      --spider-bg:#1B9AAE1F;
+      --spider2-bg: #A472D61F;
+      --good:     #35B579;
+      --good-bg:  #35B5791F;
+      --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 1px 20px rgba(0,0,0,0.25);
+    }
+  }
+  :root[data-theme="dark"] {
+    --surface:  #0B0E13;
+    --panel:    #12171E;
+    --panel-in: #161C24;
+    --ink:      #E8ECF1;
+    --muted:    #8B96A3;
+    --faint:    #626D7A;
+    --rule:     #232B34;
+    --rule-2:   #1B222A;
+    --bird-bg:  #C9821E1F;
+    --spider-bg:#1B9AAE1F;
+    --spider2-bg: #A472D61F;
+    --good:     #35B579;
+    --good-bg:  #35B5791F;
+    --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 1px 20px rgba(0,0,0,0.25);
+  }
+  :root[data-theme="light"] {
+    --surface:  #F6F7F9;
+    --panel:    #FFFFFF;
+    --panel-in: #FBFBFC;
+    --ink:      #10151C;
+    --muted:    #5B6672;
+    --faint:    #88919C;
+    --rule:     #E0E4E9;
+    --rule-2:   #EAEDF1;
+    --bird-bg:  #C9821E14;
+    --spider-bg:#1B9AAE14;
+    --spider2-bg: #A472D614;
+    --good:     #1F8F55;
+    --good-bg:  #1F8F5514;
+    --shadow: 0 1px 2px rgba(16,21,28,0.04), 0 1px 14px rgba(16,21,28,0.04);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: 3.5rem 1.5rem 6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 3rem;
+  }
+  ::selection { background: var(--bird-bg); }
+
+  /* ---- masthead ---------------------------------------------------- */
+  .masthead {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 1.5rem;
+    padding-bottom: 1.25rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 0 0 0.6rem;
+  }
+  h1 {
+    font-family: var(--display);
+    font-size: clamp(1.8rem, 4.2vw, 2.4rem);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.05;
+    margin: 0;
+    text-wrap: balance;
+  }
+  .meta-block { text-align: right; font-family: var(--mono); font-size: 0.78rem; color: var(--muted); }
+  .meta-block .n { color: var(--ink); font-weight: 600; }
+
+  .disclaimer {
+    font-size: 0.85rem;
+    color: var(--muted);
+    max-width: 58ch;
+  }
+  .disclaimer strong { color: var(--ink); }
+
+  /* ---- benchmark section header -------------------------------------- */
+  .bsection { display: flex; flex-direction: column; gap: 1rem; }
+  .bhead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem 1.5rem;
+  }
+  .bhead-left { display: flex; align-items: baseline; gap: 0.75rem; }
+  .bname {
+    font-family: var(--display);
+    font-weight: 800;
+    font-size: 1.4rem;
+    letter-spacing: -0.01em;
+  }
+  .btag {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .tblock-title {
+    font-size: 0.82rem;
+    font-weight: 650;
+    margin: 0.3rem 0 0.5rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  [data-bench="bird"] .tblock-title::before,
+  [data-bench="spider1"] .tblock-title::before,
+  [data-bench="spider2"] .tblock-title::before {
+    content: "";
+    width: 8px; height: 8px; border-radius: 2px; flex: none;
+  }
+  [data-bench="bird"] .tblock-title::before { background: var(--bird); }
+  [data-bench="spider1"] .tblock-title::before { background: var(--spider); }
+  [data-bench="spider2"] .tblock-title::before { background: var(--spider2); }
+  .tblock-title .sub { font-weight: 400; color: var(--muted); font-family: var(--mono); font-size: 0.74rem; }
+
+  /* ---- the leaderboard table -------------------------------------------- */
+  .tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 10px; background: var(--panel); box-shadow: var(--shadow); }
+  table.lb { border-collapse: collapse; width: 100%; min-width: 46rem; table-layout: fixed; font-size: 0.88rem; }
+  table.lb th, table.lb td { padding: 0.7rem 0.9rem; text-align: right; border-bottom: 1px solid var(--rule-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  table.lb th:first-child, table.lb td:first-child { text-align: center; }
+  table.lb th:nth-child(2), table.lb td:nth-child(2) { text-align: left; white-space: normal; overflow: visible; }
+  /* System gets real room; rank and date stay tight; score columns share what's left evenly */
+  table.lb.cols-7 col:nth-child(1) { width: 5%; }
+  table.lb.cols-7 col:nth-child(2) { width: 38%; }
+  table.lb.cols-7 col:nth-child(n+3):nth-child(-n+6) { width: 11%; }
+  table.lb.cols-7 col:nth-child(7) { width: 10%; }
+  table.lb.cols-8 col:nth-child(1) { width: 5%; }
+  table.lb.cols-8 col:nth-child(2) { width: 36%; }
+  table.lb.cols-8 col:nth-child(n+3):nth-child(-n+7) { width: 9%; }
+  table.lb.cols-8 col:nth-child(8) { width: 10%; }
+  table.lb.cols-6 col:nth-child(1) { width: 5%; }
+  table.lb.cols-6 col:nth-child(2) { width: 42%; }
+  table.lb.cols-6 col:nth-child(n+3):nth-child(-n+5) { width: 13%; }
+  table.lb.cols-6 col:nth-child(6) { width: 12%; }
+  table.lb thead th {
+    font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--rule);
+  }
+  table.lb td { font-variant-numeric: tabular-nums; }
+  table.lb tbody tr:last-child td { border-bottom: none; }
+  table.lb td.rank { font-family: var(--mono); font-weight: 700; color: var(--faint); font-size: 1rem; }
+  table.lb td.all-col, table.lb th.all-col { font-weight: 700; }
+  [data-bench="bird"] table.lb td.all-col { color: var(--bird); }
+  [data-bench="spider1"] table.lb td.all-col { color: var(--spider); }
+  [data-bench="spider2"] table.lb td.all-col { color: var(--spider2); }
+
+  tr.rank1 td.rank { color: var(--ink); }
+  [data-bench="bird"] tr.rank1 { background: var(--bird-bg); }
+  [data-bench="spider1"] tr.rank1 { background: var(--spider-bg); }
+  [data-bench="spider2"] tr.rank1 { background: var(--spider2-bg); }
+
+  .sysname { font-weight: 650; font-size: 0.92rem; }
+  .tagrow { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.3rem; }
+  .tag {
+    display: inline-flex; align-items: center; gap: 0.25rem;
+    font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.02em;
+    padding: 0.1rem 0.4rem; border-radius: 3px;
+    background: var(--panel-in); border: 1px solid var(--rule-2); color: var(--muted);
+  }
+  .tag.trained { color: var(--good); background: var(--good-bg); border-color: transparent; }
+
+  tr.pending td { color: var(--faint); font-style: italic; }
+  tr.pending .sysname { color: var(--faint); font-style: italic; }
+  tr.pending .rank { color: var(--rule); }
+
+  tr.ceiling td { border-bottom: 1px dashed var(--rule-2); }
+  tr.ceiling .sysname { font-weight: 600; }
+  [data-bench="spider1"] tr.ceiling .all-col { color: var(--spider); opacity: 0.75; }
+  [data-bench="spider2"] tr.ceiling .all-col { color: var(--spider2); opacity: 0.75; }
+  tr.ceiling .rank { color: var(--rule); font-size: 0.85rem; }
+
+  /* ---- secondary reference table (our own diagnostics, not official) --- */
+  .refnote {
+    font-size: 0.8rem; color: var(--muted);
+    display: flex; flex-wrap: wrap; gap: 0.4rem 1.75rem;
+    padding: 0.15rem 0.2rem;
+  }
+  .refnote b { color: var(--ink); font-family: var(--mono); }
+
+  /* ---- methodology / footnotes ------------------------------------------ */
+  .panel-note {
+    background: var(--panel);
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    padding: 1.1rem 1.3rem;
+    font-size: 0.86rem;
+    color: var(--muted);
+  }
+  .panel-note h3 { font-family: var(--sans); font-size: 0.8rem; font-weight: 700; color: var(--ink); margin: 0 0 0.5rem; }
+  .panel-note p { margin: 0 0 0.6rem; max-width: 68ch; }
+  .panel-note p:last-child { margin-bottom: 0; }
+  .panel-note code {
+    font-family: var(--mono); font-size: 0.85em; background: var(--panel-in);
+    padding: 0.08em 0.32em; border-radius: 3px; color: var(--ink);
+  }
+  .grid2 { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
+
+  .foot { border-top: 1px solid var(--rule); padding-top: 1.2rem; font-size: 0.78rem; color: var(--faint); font-family: var(--mono); }
+  a { color: inherit; }
+  a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--spider); outline-offset: 2px; }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <div>
+      <p class="eyebrow">Text-to-SQL &middot; internal leaderboard</p>
+      <h1>Every run we've measured, ranked.</h1>
+    </div>
+    <div class="meta-block">
+      <div><span class="n">5</span> runs tracked</div>
+      <div>last updated 11 Aug 2026</div>
+    </div>
+  </header>
+
+  <p class="disclaimer"><strong>This is our own tracking board, not the public leaderboards.</strong> Every metric below is computed the same way BIRD's and Spider's official evaluators compute it — but these rows are our own runs, ranked against each other. No submission has been made to either public leaderboard.</p>
+
+  <!-- ======================= BIRD ======================= -->
+  <section class="bsection" data-bench="bird">
+    <div class="bhead">
+      <div class="bhead-left">
+        <span class="bname">BIRD dev</span>
+      </div>
+      <span class="btag">1,534 questions &middot; 11 databases</span>
+    </div>
+
+    <div class="tablewrap">
+      <table class="lb cols-7">
+        <colgroup><col><col><col><col><col><col><col></colgroup>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>System</th>
+            <th>Simple<br><span style="font-weight:400">n=925</span></th>
+            <th>Moderate<br><span style="font-weight:400">n=464</span></th>
+            <th>Challenging<br><span style="font-weight:400">n=145</span></th>
+            <th class="all-col">All<br><span style="font-weight:400">n=1,534</span></th>
+            <th>Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="rank1">
+            <td class="rank">1</td>
+            <td>
+              <div class="sysname">Writer (7B) + trained reviser (3B)</div>
+              <div class="tagrow">
+                <span class="tag">writer-base</span>
+                <span class="tag trained">reviser: SFT-trained</span>
+              </div>
+            </td>
+            <td>62.6%</td>
+            <td>46.6%</td>
+            <td>45.5%</td>
+            <td class="all-col">56.1%</td>
+            <td>10 Aug</td>
+          </tr>
+          <tr>
+            <td class="rank">2</td>
+            <td>
+              <div class="sysname">Writer (7B) only</div>
+              <div class="tagrow">
+                <span class="tag">writer-base</span>
+                <span class="tag">no separate reviser</span>
+              </div>
+            </td>
+            <td>60.8%</td>
+            <td>46.1%</td>
+            <td>42.1%</td>
+            <td class="all-col">54.6%</td>
+            <td>6 Aug</td>
+          </tr>
+          <tr>
+            <td class="rank">3</td>
+            <td>
+              <div class="sysname">Writer SFT + trained reviser</div>
+              <div class="tagrow">
+                <span class="tag">writer: SFT adapter (stale interface)</span>
+                <span class="tag trained">reviser: SFT-trained</span>
+              </div>
+            </td>
+            <td>57.6%</td>
+            <td>45.7%</td>
+            <td>38.6%</td>
+            <td class="all-col">52.2%</td>
+            <td>10 Aug</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel-note" style="margin-top:0.85rem">
+      <h3>Why #3 scores below the untrained baseline</h3>
+      <p>This writer adapter was fine-tuned against a JSON-envelope prompt format (<code>{"sql": ...}</code>) that no longer exists in the pipeline &mdash; the system moved to a DDL-schema, <code>&lt;think&gt;/&lt;answer&gt;</code> format afterward (see the Render DDL stage in the <a href="https://claude.ai/code/artifact/e22328ce-896e-4830-b0a4-709f599ec319" target="_blank" rel="noopener">system-overview artifact</a>). Serving it under a prompt shape it was never trained on didn't just fail to help &mdash; oracle EX stayed roughly flat (70.7% vs 71.1% for #1) while lost-to-selection rose to <b>284</b> (vs 229 for #1), meaning generation got noisier and the reviser had a harder job. A trained model is a commitment to whatever interface existed at training time; this row is what happens when the system's interface moves on without it.</p>
+    </div>
+
+    <div class="refnote">
+      <span><b>#1 oracle EX</b> 71.1% &middot; lost to selection 229</span>
+      <span><b>#2 oracle EX</b> 68.8% &middot; lost to selection 219</span>
+      <span>paired McNemar, #1 vs #2: <b>p = 0.149</b> (not significant, 254 discordant)</span>
+    </div>
+  </section>
+
+  <!-- ======================= SPIDER 1.0 ======================= -->
+  <section class="bsection" data-bench="spider1">
+    <div class="bhead">
+      <div class="bhead-left">
+        <span class="bname">Spider 1.0 dev</span>
+      </div>
+      <span class="btag">1,034 questions &middot; 20 databases</span>
+    </div>
+
+    <div class="refnote" style="margin-bottom:0.2rem">
+      <span><b>target</b> 85.0% test-suite EX</span>
+      <span><b>current</b> 72.0%</span>
+      <span><b>oracle ceiling</b> 88.6% &mdash; above target, so this is a selection problem, not a generation problem (full breakdown below)</span>
+    </div>
+
+    <p class="tblock-title">Execution Accuracy &mdash; with values <span class="sub">our predicted literals, run against the test-suite databases</span></p>
+    <div class="tablewrap">
+      <table class="lb cols-8">
+        <colgroup><col><col><col><col><col><col><col><col></colgroup>
+        <thead>
+          <tr>
+            <th>#</th><th>System</th>
+            <th>Easy<br><span style="font-weight:400">n=248</span></th>
+            <th>Medium<br><span style="font-weight:400">n=446</span></th>
+            <th>Hard<br><span style="font-weight:400">n=174</span></th>
+            <th>Extra<br><span style="font-weight:400">n=166</span></th>
+            <th class="all-col">All<br><span style="font-weight:400">n=1,034</span></th>
+            <th>Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="rank1">
+            <td class="rank">1</td>
+            <td>
+              <div class="sysname">Writer (7B) + trained reviser (3B)</div>
+              <div class="tagrow">
+                <span class="tag">writer-base</span>
+                <span class="tag trained">reviser: SFT-trained</span>
+              </div>
+            </td>
+            <td>87.1%</td>
+            <td>77.4%</td>
+            <td>64.9%</td>
+            <td>42.2%</td>
+            <td class="all-col">72.0%</td>
+            <td>10 Aug</td>
+          </tr>
+          <tr class="ceiling">
+            <td class="rank">&#8734;</td>
+            <td>
+              <div class="sysname">Oracle &mdash; best of the 8 generated candidates</div>
+              <div class="tagrow"><span class="tag">not a system &mdash; the selection ceiling, scored the official way</span></div>
+            </td>
+            <td>96.0%</td>
+            <td>92.6%</td>
+            <td>82.2%</td>
+            <td>73.5%</td>
+            <td class="all-col">88.6%</td>
+            <td>10 Aug</td>
+          </tr>
+          <tr class="pending">
+            <td class="rank">&mdash;</td>
+            <td><div class="sysname">Writer (7B) only</div><div class="tagrow"><span class="tag">running now</span></div></td>
+            <td colspan="6">would isolate the reviser's contribution here, the way row 2 does for BIRD above</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="tblock-title" style="margin-top:1.4rem">Exact Set Match &mdash; without values <span class="sub">structural match; literal values stripped before comparing on both sides</span></p>
+    <div class="tablewrap">
+      <table class="lb cols-8">
+        <colgroup><col><col><col><col><col><col><col><col></colgroup>
+        <thead>
+          <tr>
+            <th>#</th><th>System</th>
+            <th>Easy</th><th>Medium</th><th>Hard</th><th>Extra</th>
+            <th class="all-col">All</th><th>Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="rank1">
+            <td class="rank">1</td>
+            <td>
+              <div class="sysname">Writer (7B) + trained reviser (3B)</div>
+              <div class="tagrow">
+                <span class="tag">writer-base</span>
+                <span class="tag trained">reviser: SFT-trained</span>
+              </div>
+            </td>
+            <td>48.8%</td>
+            <td>38.1%</td>
+            <td>29.3%</td>
+            <td>12.0%</td>
+            <td class="all-col">35.0%</td>
+            <td>10 Aug</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="refnote">
+      <span><b>our own single-instance EX</b> 77.1% &middot; 5.1pp higher than the official number above &mdash; the inflation the test suite exists to catch</span>
+      <span><b>oracle EX</b> 89.4% &middot; lost to selection 127</span>
+    </div>
+  </section>
+
+  <!-- ======================= SPIDER 2.0-LITE (local subset) ======================= -->
+  <section class="bsection" data-bench="spider2">
+    <div class="bhead">
+      <div class="bhead-left">
+        <span class="bname">Spider 2.0-Lite dev &mdash; local subset</span>
+      </div>
+      <span class="btag">135 questions &middot; 30 databases &middot; SQLite-only, zero external account</span>
+    </div>
+
+    <div class="refnote" style="margin-bottom:0.2rem">
+      <span><b>not a target</b> &mdash; explored to answer &ldquo;how do we benchmark against Spider 2.0,&rdquo; not to chase</span>
+      <span><b>current</b> 5.93% official EX</span>
+      <span><b>oracle ceiling</b> 12.6% &mdash; low in absolute terms, but still &gt;2&times; actual, so still a selection gap, just against a much lower ceiling</span>
+    </div>
+
+    <div class="tablewrap">
+      <table class="lb cols-6">
+        <colgroup><col><col><col><col><col><col></colgroup>
+        <thead>
+          <tr>
+            <th>#</th><th>System</th>
+            <th class="all-col">EX<br><span style="font-weight:400">n=135</span></th>
+            <th>Oracle EX<br><span style="font-weight:400">best of 8</span></th>
+            <th>Executes</th>
+            <th>Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="rank1">
+            <td class="rank">1</td>
+            <td>
+              <div class="sysname">Writer (7B) + trained reviser (3B)</div>
+              <div class="tagrow">
+                <span class="tag">writer-base</span>
+                <span class="tag trained">reviser: SFT-trained (BIRD-train only)</span>
+              </div>
+            </td>
+            <td class="all-col">5.93%</td>
+            <td>12.59%</td>
+            <td>79.3%</td>
+            <td>11 Aug</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel-note" style="margin-top:0.85rem">
+      <h3>Why this number is so much lower than BIRD or Spider1</h3>
+      <p>Not a regression &mdash; a different problem. These are enterprise-style, multi-step business-logic questions (RFM customer segmentation, symmetric moving averages, career-span calculations) on 30 schemas this system has never trained on or seen the shape of, unlike BIRD/Spider1 where the reviser was trained on that exact benchmark family. Gold SQL text is shipped for only ~24/135 questions here &mdash; scoring instead runs our predicted SQL and compares the <em>result</em> against the official gold result set per question (<code>evaluation_suite/gold/exec_result/</code>, condition-column + order tolerance), the same methodology <code>eval/vendor/spider2_lite/evaluate.py</code> uses, run directly as the official cross-check. Full derivation of exactly what prompt this system sends per question is in the <a href="https://claude.ai/code/artifact/e22328ce-896e-4830-b0a4-709f599ec319" target="_blank" rel="noopener">system-overview artifact</a>.</p>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="panel-note">
+      <h3>Why BIRD has one table and Spider1 has two</h3>
+      <p>BIRD's own official evaluation <em>is</em> single-database execution accuracy &mdash; not an approximation of it, so one table is the whole picture.</p>
+      <p>Spider 1.0 publishes two separate leaderboards on <a href="https://yale-lily.github.io/spider" target="_blank" rel="noopener">yale-lily.github.io/spider</a>: <em>Execution with Values</em> and <em>Exact Set Match without Values</em>. Both tables above are computed exactly the way those two are &mdash; the first runs our predicted SQL, literals and all, against ~20&ndash;30 database perturbations per schema; the second strips literal values from both sides and compares SQL structure only. They are different metrics, not two attempts at the same one, which is why the same system scores 72.0% on one and 35.0% on the other.</p>
+    </div>
+    <div class="panel-note">
+      <h3>How to read the reviser's BIRD result</h3>
+      <p>+1.6pp is real and positive &mdash; 139 questions flipped from wrong to right against 115 the other way &mdash; but at 254 discordant pairs it doesn't clear conventional significance (p = 0.149). Two GRPO (reinforcement learning) runs on the same reviser, attempted first, produced no learning signal at all. The ranked entry above is supervised fine-tuning on a deterministic reframing of that same corpus &mdash; full story in the <a href="https://claude.ai/code/artifact/e22328ce-896e-4830-b0a4-709f599ec319" target="_blank" rel="noopener">system-overview artifact</a>.</p>
+    </div>
+    <div class="panel-note">
+      <h3>The plan for 85% on Spider1</h3>
+      <p>Scoring every generated candidate (not just the one picked) through the official evaluator puts the ceiling at 88.6% &mdash; above target, and rising with question difficulty: even in the hardest bucket, a correct candidate already exists among the 8 samples 73.5% of the time, against only 42.2% actually selected. That makes this a <strong>selection</strong> problem, the same shape as BIRD's, not a generation problem &mdash; the lever is a better reviser, not more or bigger samples. The current reviser was trained purely on BIRD-train and has never seen a Spider1 question; the baseline run in progress will show how much of the current 72.0% it's already contributing on a benchmark it's never adapted to.</p>
+    </div>
+  </section>
+
+  <p class="foot">
+    eval/results/devfull_csc &middot; eval/results/reviser_ab_sft &middot; eval/results/writer_sft_reviser_sft &middot;
+    eval/results/spider1_dev &middot; oracle via scripts/eval_spider1_oracle.py &middot;
+    Spider1 scored with eval/vendor (taoyds/test-suite-sql-eval, vendored, Apache-2.0) against
+    data/spider1/test_suite_database. eval/results/spider2_lite_local, scored with
+    eval/vendor/spider2_lite (xlang-ai/Spider2, vendored, Apache-2.0) via scripts/eval_spider2_lite_local.py.
+    Writer: Qwen2.5-Coder-7B-Instruct (4-bit AWQ). Reviser: Qwen2.5-Coder-3B-Instruct.
+  </p>
+
+</div>

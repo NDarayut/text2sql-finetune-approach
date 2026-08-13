@@ -1,0 +1,39 @@
+[project]
+name = "text2sql-system"
+version = "0.1.0"
+description = "Text-to-SQL system combining APEX-SQL agentic exploration, Text2SQL-for-Enterprise pipeline shape, and LitE-SQL fine-tuning technique"
+requires-python = ">=3.11,<3.13"
+readme = "README.md"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.46.0",
+    "peft>=0.13.0",
+    "trl>=0.11.0",
+    "bitsandbytes>=0.44.0",
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "sentence-transformers>=3.2.0",
+    "chromadb>=0.5.0",
+    "vllm>=0.6.3",
+    "streamlit>=1.39.0",
+    "pandas>=2.2.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "sqlglot>=25.0.0",
+    "snowflake-connector-python>=3.12.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.32.0",
+    "tqdm>=4.66.0",
+    "sqlparse>=0.5.5",
+    "nltk>=3.10.2",
+    "google-cloud-bigquery>=3.43.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[tool.uv]
+package = false

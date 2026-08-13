@@ -1,0 +1,73 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Data & datasets (large, downloaded separately)
+data/
+!data/.gitkeep
+
+# Model checkpoints & training artifacts
+checkpoints/
+*.safetensors
+*.bin
+*.gguf
+*.pt
+
+# Vector index storage
+chroma_db/
+*.chroma/
+
+# Eval results (can be large; keep structure, not content)
+eval/results/*
+!eval/results/.gitkeep
+
+# Env / secrets
+.env
+*.env
+secrets.yaml
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
+
+# training artifacts (adapters/merged weights are large and reproducible)
+out/
+data/sft/
+data/cache/
+
+# Not part of this branch's curated snapshot -- eval/training/experiment
+# code that lives on the project's other (unpublished) branches and shares
+# this working tree, but was never intended to ship here.
+eval/vendor/
+eval/runner.py
+eval/results/
+scripts/eval_*.py
+scripts/run_bird_dev.py
+scripts/run_spider1_dev.py
+scripts/run_spider2_lite_local.py
+scripts/run_stratified.py
+scripts/download_*.sh
+scripts/serve_reviser_base.sh
+scripts/serve_writer_sft.sh
+scripts/serve_writer_gpu0.sh
+scripts/setup_spider2_snow.md
+scripts/experiments/
+training/
+dashboard/
+papers/
+research_framework/
+docs/architecture.md
+docs/experiments.md
+docs/handoff.md
+docs/models.md
+docs/next_architecture.md
+docs/papers_summary.md
+src/schema_index/build_and_verify.py
+src/schema_index/domain_knowledge_index.py
+src/schema_index/example_query_index.py
