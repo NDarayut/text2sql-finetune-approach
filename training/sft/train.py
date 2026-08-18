@@ -120,7 +120,11 @@ def train(args: argparse.Namespace) -> None:
         quantization_config=quant_config,
     )
 
-    trainer.train()
+    # resume automatically if a checkpoint from a killed/crashed run is sitting
+    # in --out -- e.g. a mid-run CUDA OOM on one outlier-length example
+    # shouldn't throw away the steps already trained
+    resume = any(Path(args.out).glob("checkpoint-*")) if Path(args.out).exists() else False
+    trainer.train(resume_from_checkpoint=resume)
     trainer.save_model(args.out)
     print(f"adapter saved to {args.out}")
 
