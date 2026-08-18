@@ -13,6 +13,10 @@ scripts/serve_writer.sh).
 GPU note: both vLLM servers must be stopped first -- they hold ~85% of each
 card's memory. `pkill -f "vllm serve"` before running this.
 
+Also used, via --base-model, to train the reviser (Qwen2.5-Coder-3B-Instruct)
+on the merge-revision corpus -- same recipe, different backbone and data; see
+training/sft/build_reviser_dataset.py for that corpus's shape.
+
 Usage:
     uv run python -m training.sft.train --data data/sft/bird_train.jsonl
     uv run python -m training.sft.train --merge out/sft-adapter --out out/sft-merged
@@ -24,7 +28,7 @@ import argparse
 import json
 from pathlib import Path
 
-BASE_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
+DEFAULT_BASE_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
 
 
 def load_examples(path: str) -> list[dict]:
@@ -51,7 +55,7 @@ def train(args: argparse.Namespace) -> None:
         test_size=args.eval_fraction, seed=args.seed
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
+    tokenizer = AutoTokenizer.from_pretrained(args.base_model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -107,7 +111,7 @@ def train(args: argparse.Namespace) -> None:
     )
 
     trainer = SFTTrainer(
-        model=BASE_MODEL,
+        model=args.base_model,
         args=sft_config,
         train_dataset=dataset["train"],
         eval_dataset=dataset["test"],
@@ -121,7 +125,7 @@ def train(args: argparse.Namespace) -> None:
     print(f"adapter saved to {args.out}")
 
 
-def merge(adapter_dir: str, out_dir: str) -> None:
+def merge(adapter_dir: str, out_dir: str, base_model: str) -> None:
     """Merges the LoRA adapter into bf16 base weights so vLLM can serve it.
 
     Loads the base in bf16 rather than 4-bit: merging into a quantized base
@@ -133,17 +137,19 @@ def merge(adapter_dir: str, out_dir: str) -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     base = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL, dtype=torch.bfloat16, device_map="cpu"
+        base_model, dtype=torch.bfloat16, device_map="cpu"
     )
     model = PeftModel.from_pretrained(base, adapter_dir)
     model = model.merge_and_unload()
     model.save_pretrained(out_dir, safe_serialization=True)
-    AutoTokenizer.from_pretrained(BASE_MODEL).save_pretrained(out_dir)
+    AutoTokenizer.from_pretrained(base_model).save_pretrained(out_dir)
     print(f"merged model written to {out_dir}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL,
+                        help="e.g. Qwen/Qwen2.5-Coder-3B-Instruct to train the reviser instead of the writer")
     parser.add_argument("--data", default="data/sft/bird_train.jsonl")
     parser.add_argument("--out", default="out/sft-adapter")
     parser.add_argument("--epochs", type=float, default=2.0)
@@ -168,7 +174,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.merge:
-        merge(args.merge, args.out)
+        merge(args.merge, args.out, args.base_model)
     else:
         train(args)
 
