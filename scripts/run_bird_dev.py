@@ -125,6 +125,14 @@ def main() -> None:
                         help="'writer' = SFT adapter, 'writer-base' = raw instruct weights")
     parser.add_argument("--writer-urls", default="http://localhost:8000",
                         help="comma-separated vLLM replicas, one per GPU")
+    parser.add_argument("--reviser-model", default=None,
+                        help="model name for the merge-revision call, e.g. 'reviser' "
+                             "(scripts/serve_reviser_sft.sh) or 'reviser-base' "
+                             "(scripts/serve_reviser_base.sh). Omit to have the writer "
+                             "serve both roles.")
+    parser.add_argument("--reviser-urls", default=None,
+                        help="comma-separated vLLM replicas for --reviser-model; "
+                             "required if --reviser-model is set")
     parser.add_argument("--workers", type=int, default=8,
                         help="questions in flight at once; keeps the GPUs fed while "
                              "other questions execute SQL and score")
@@ -188,8 +196,17 @@ def main() -> None:
     client = VLLMPool(urls, model=args.writer_model)
     print(f"replicas: {', '.join(urls)}   workers: {args.workers}\n", flush=True)
 
+    reviser_client = None
+    if args.reviser_model:
+        if not args.reviser_urls:
+            parser.error("--reviser-model requires --reviser-urls")
+        reviser_urls = [u.strip() for u in args.reviser_urls.split(",") if u.strip()]
+        reviser_client = VLLMPool(reviser_urls, model=args.reviser_model)
+        print(f"reviser: {args.reviser_model} @ {', '.join(reviser_urls)}\n", flush=True)
+
     predict_fn = make_predict_fn(
         writer_client=client,
+        reviser_client=reviser_client,
         embedding_index=index,
         token_budget=args.token_budget,
         schema_cache=schema_cache,   # pre-warmed, read-only, shared
@@ -209,6 +226,7 @@ def main() -> None:
         summary["writer_model"] = args.writer_model
         summary["workers"] = args.workers
         summary["replicas"] = urls
+        summary["reviser_model"] = args.reviser_model  # None => writer served both roles
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         elapsed = time.time() - started
         rate = counter["new"] / max(1e-9, elapsed / 60)
