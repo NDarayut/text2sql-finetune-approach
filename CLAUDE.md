@@ -1,0 +1,199 @@
+# Text-to-SQL system — project state
+
+A writer+reviser pipeline for BIRD, Spider 1.0, and Spider 2.0 (Lite local
+subset + Snow), built by combining APEX-SQL / Text2SQL-for-Enterprise /
+LitE-SQL (see `README.md` and `docs/architecture.md` for the design; this file
+is the fast-orientation summary for picking work back up).
+
+**Branch**: `fix/refine-loop-and-oracle-instrumentation` (not `main`). Several
+scripts/files are uncommitted on this branch — check `git status` before
+assuming a script exists elsewhere; some were restored from the orphan
+`public-release` branch mid-session (e.g. `scripts/serve_reviser_sft.sh`).
+
+## The pipeline, in one line
+
+Writer (Qwen2.5-Coder-7B-Instruct, 4-bit AWQ) generates candidate SQL against
+a rendered DDL schema; a reviser (Qwen2.5-Coder-3B-Instruct + LoRA) merges/
+picks between two candidates. Both served via vLLM, `--served-model-name
+writer` / `reviser`, talked to through `src/llm/client.py`.
+
+Serving:
+```bash
+scripts/serve_writer.sh                          # GPU 1 by default, port 8000
+CUDA_VISIBLE_DEVICES=0 ... vllm serve ... --port 8000   # or pin GPU 0 manually — see below
+ADAPTER=out/<reviser-dir> GPU=1 PORT=8001 scripts/serve_reviser_sft.sh
+```
+`scripts/serve_writer.sh` and `scripts/serve_writer_sft.sh` hardcode
+`CUDA_VISIBLE_DEVICES=1`; `scripts/serve_writer_gpu0.sh` is a GPU-0 replica but
+listens on port 8001 (conflicts with the reviser's default port) — when both
+need pinning to specific GPUs, it's often simplest to invoke `vllm serve`
+directly rather than fight the scripts' hardcoded GPU assignments.
+
+## Current best results (as of 20 Aug 2026)
+
+Full leaderboard, kept up to date, with panel notes explaining every number:
+**https://claude.ai/code/artifact/6338081f-36fe-4efd-a2e6-685f80f5b628**
+
+| Benchmark | Best system | EX |
+|---|---|---|
+| BIRD dev (1,534 q) | writer + reviser SFT'd on **BIRD-train only** | 56.1% (challenging 45.5%) |
+| Spider1 dev (1,034 q, official test-suite) | writer + reviser SFT'd on **BIRD+Spider1 combined** | 76.2% exec / 43.1% exact-match |
+| Spider2-Lite local subset (135 q) | writer + reviser SFT'd on BIRD-train only | 5.93% official EX (oracle 12.6%) |
+
+**No single reviser wins everywhere** — BIRD-only reviser is best on BIRD,
+BIRD+Spider1-combined reviser is best on Spider1, trade-off is real and
+described in the leaderboard's panel notes.
+
+## Latest experiment (20 Aug) — teacher-distillation ceiling: NO-GO
+
+Before spending GPU time distilling reasoning traces from a frontier teacher
+into the reviser, measured whether a frontier model can even do the selection.
+`scripts/experiments/teacher_replay.py` replays the cases the reviser lost,
+constructing a two-candidate discrimination task from stored `candidate_sqls`
+and scoring the teacher's pick by execution.
+
+Result on `deepseek-v4-flash:preview` (BIRD dev, `eval/results/teacher_replay_stage2`):
+
+| | measured |
+|---|---|
+| Recovery on lost cases | 33/60 = **55.0%** [42.5%, 66.9%] |
+| Breakage on working cases | 13/48 = **27.1%** [16.6%, 41.0%] |
+| Projected net BIRD EX | **−5.48pp** |
+
+**The control arm is the whole finding.** Recovery alone reads as "+9.6pp, go
+build it". But the working population (826) is 3.3x the lost population (254),
+so breakage must stay under **16.9%** just to break even at 55% recovery — and
+measured breakage's CI *lower bound* is 16.6%. Never measure recovery without
+measuring breakage on the same run; a lift number alone is meaningless here.
+
+Two things worth carrying forward:
+
+- **Selection is NOT information-limited.** 55% of the lost accuracy is
+  recoverable from the prompt the reviser already gets. The dead end I expected
+  (the prompt lacks the information) did not happen.
+- **The problem is uniform re-judging.** A model applying judgement to every
+  disagreement fixes some cases and destroys others at a similar rate. The
+  teacher isn't better at discrimination, just differently biased — it still
+  favours the vote leader (70.6% recovery when the correct answer is Candidate
+  1 vs 48.8% when it's Candidate 2). Of 13 breakages, 8 were mis-selection and
+  5 were the teacher *rewriting* a working query into a broken one (25% of
+  control cases got rewritten; 42% of those rewrites broke it).
+
+So the lever is **gating or widening what revision sees**, not making the judge
+smarter — a mechanism change, consistent with the principle below.
+
+### Where the 254 lost cases actually go (measured, n=120 sample)
+
+Grouping each lost question's candidates by executed result and finding the
+correct group's rank by vote:
+
+| correct answer's result group | share of lost cases |
+|---|---|
+| inside the top-2 **shown** to the reviser | **68%** (~173 questions) |
+| group 3+ — **never shown** (`DEFAULT_TOP_K_GROUPS = 2`) | 32% (~81 questions) |
+
+Two distinct problems, and they need different fixes:
+
+- **32% are unreachable by construction.** `src/writer/ddl_writer.py:59`
+  `DEFAULT_TOP_K_GROUPS = 2` means the merge prompt only ever shows the top two
+  result groups. No judge — distilled, RL'd or frontier — can pick an answer it
+  is not shown. Cheapest test in the whole project: raise it to 3-4 and run
+  BIRD dev. One eval run, no training, no API spend. Ceiling is ~+5.3pp, and
+  real gain will be less since extra candidates may also confuse currently
+  working cases.
+- **68% are genuine mis-selection**, where the teacher measured 55% recovery
+  against 27% breakage — i.e. not solvable by swapping in a better judge.
+
+**Trap that nearly caused a false claim:** `oracle_rank` in `predictions.jsonl`
+indexes *SQL positions* in `candidate_sqls`, NOT result groups, and several
+SQLs collapse into one group. By SQL position the split looks like 74%
+never-shown; by result group — which is what the prompt actually renders — it
+is 32%. Always group before reasoning about what the reviser saw.
+
+Also note `candidate_sqls` has revisions appended back into it
+(`ddl_writer.py:384-386`), so any rank computed from it is approximate.
+
+Vote margin was tested as a gating signal and is too weak on its own: lost
+cases median margin 2.0 vs 3.0 for correct ones (38% vs 60% at margin>=3).
+
+## Earlier experiment (20 Aug) — hard-BIRD oversampling: negative result
+
+Hypothesis: the BIRD+Spider1 combined reviser regressed BIRD's *challenging*
+bucket (45.5%→40.7%) because BIRD rows were diluted 3:1 by Spider1 rows in the
+combined SFT corpus. Fix tried: score every training row's `gold_sql` by
+structural complexity (joins/nesting/aggregation/set-ops — rule-based, not
+model-judged, per the design principle below) and triple-weight the hardest
+9.5% of BIRD rows before retraining (`training/sft/oversample_hard_bird.py`).
+
+**Result: made it worse, not better.** Challenging fell further to 38.6%.
+Overall BIRD and Spider1 both stayed flat (noise-level). Diagnostic: on this
+run oracle EX is 70.4% vs actual EX 53.9% — the reviser already *generates*
+the right candidate most of the time, it's failing to *select* it. Reweighting
+the SFT corpus is a generation-side lever and can't fix a selection-side gap.
+Full writeup and numbers: leaderboard artifact above, `eval/results/
+reviser_v2_full/`, `eval/results/spider1_v2_full/`.
+
+**Recommended next step, not yet started**: pull the BIRD challenging-bucket
+questions from `eval/results/reviser_v2_full/predictions.jsonl` where a
+correct candidate existed but the reviser picked the wrong one
+(`lost_to_selection`), and look for a mechanistic pattern (position bias,
+SQL-construct confusion, etc.) before trying another training-side fix blind.
+
+## One validated design principle
+
+**Replace model judgement with mechanism.** Every intervention that asked the
+model to judge itself (RL/GRPO reward shaping, self-critique) has failed to
+show a learning signal on this project, twice. Every deterministic/mechanistic
+intervention (SFT on execution-verified outcomes, rule-based complexity
+scoring, deterministic identifier repair) has produced a measurable, real
+effect — not always positive, but real and interpretable. Weigh new ideas
+against this before spending a training run on them.
+
+## Training recipe (SFT, both writer and reviser)
+
+QLoRA: r=32, alpha=64, 4-bit NF4 base, `assistant_only_loss=True`, gradient
+checkpointing. `training/sft/train.py --base-model <hf-id> --data <jsonl> --out
+<dir> --max-seq-len <n>`. Auto-resumes from the latest `checkpoint-*` in `--out`
+if one exists (`save_steps` = `--eval-steps`, default 100, `save_total_limit=2`
+— only the last 2 checkpoints are kept). **Known bug, not yet fixed**:
+`device_map={"": 0}` is hardcoded, always landing training on physical GPU 0
+regardless of which GPU is serving inference — GPU 0 is also the physically-
+connected desktop-display GPU and carries ~370-413MB permanent Xorg/
+gnome-shell overhead, which caused 2 OOMs this session before this was found.
+Pin training to GPU 1 with `CUDA_VISIBLE_DEVICES=1` until this is
+parameterized properly.
+
+Reviser SFT corpus: `training/sft/build_reviser_dataset.py --corpus <one or
+more GRPO-style jsonl files> --out <path>`. Targets are constructed from
+execution outcomes, not imitation of gold SQL text — see the module docstring
+for why (SFT beat 2 rounds of GRPO with no learning signal at all).
+
+## Eval harness
+
+`scripts/run_bird_dev.py`, `scripts/run_spider1_dev.py`,
+`scripts/run_spider2_lite_local.py` — all resumable, all accept
+`--writer-model/--writer-urls` and `--reviser-model/--reviser-urls` (comma-
+separated replica URLs). BIRD and Spider2-Lite's own in-loop scoring *is* the
+official metric. **Spider 1.0 is not** — its official evaluator is a
+test-suite scorer (`scripts/eval_spider1_official.py`, vendored
+`taoyds/test-suite-sql-eval` under `eval/vendor/`) that runs predicted SQL
+against ~20-30 perturbed DB instances per schema and scores materially lower
+than the runner's own single-instance in-loop EX. Always re-score Spider1
+through the official evaluator before treating a number as final/comparable.
+
+Screen at 20-50 questions first to sanity-check, confirm with a full run
+before drawing conclusions — full BIRD dev is ~1,534 q / ~50-70min at 8
+workers, full Spider1 dev ~1,034 q / ~35-40min.
+
+Dashboard: `streamlit run dashboard/app.py` (or see `dashboard/` for the exact
+entrypoint) to browse/compare stored runs under `eval/results/`.
+
+## More detail
+
+- `docs/handoff.md` — narrative handoff log of in-progress/recently-finished
+  work, written for whoever (human or Claude) picks this up next.
+- `docs/architecture.md`, `docs/next_architecture.md` — system design.
+- `docs/experiments.md` — what's been tried, including dead ends (e.g. the
+  two GRPO runs with no learning signal).
+- `docs/papers_summary.md` — what was borrowed/adapted/dropped from each
+  source paper and why.
