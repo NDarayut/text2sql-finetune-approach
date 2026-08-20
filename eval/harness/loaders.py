@@ -97,8 +97,62 @@ def load_spider2_snow(data_dir: str | Path) -> list[Question]:
     return questions
 
 
+def load_spider2_lite_local(data_dir: str | Path) -> list[Question]:
+    """The 135-question **local-SQLite subset** of Spider2-Lite's 547 total
+    instances -- the only slice runnable with zero external (BigQuery/Snowflake)
+    accounts. See scripts/run_spider2_lite_local.py's module docstring for the
+    full context on why this split exists and how it's scored.
+
+    Expects data/spider2/spider2-lite/ (the xlang-ai/Spider2 spider2-lite
+    checkout): spider2-lite.jsonl (all 547 instances, {instance_id, db,
+    question, external_knowledge}) and resource/databases/<db>.sqlite (flat,
+    unlike BIRD/Spider1's one-subfolder-per-db_id layout -- callers must use
+    their own db_path_template, not the {db_id}/{db_id}.sqlite BIRD/Spider1
+    assume).
+
+    Local instances are identified by instance_id prefix "local" (vs "bq"/
+    "sf"/"local_sqlite... in principle, but in practice this prefix alone
+    exactly matches the local-SQLite subset -- verified against the 135 count
+    in this module's own docstring and the runner's).
+
+    gold_sql is shipped for only ~24/135 of these (evaluation_suite/gold/sql/
+    <instance_id>.sql); the rest score against evaluation_suite/gold/exec_result/
+    instead (see scripts/run_spider2_lite_local.py's score_against_gold), so
+    gold_sql is "" rather than absent for those -- exact_match_ex-style scoring
+    would be blind on them regardless of whether this field is populated.
+    """
+    data_dir = Path(data_dir)
+    manifest_path = data_dir / "spider2-lite.jsonl"
+    gold_sql_dir = data_dir / "evaluation_suite" / "gold" / "sql"
+
+    questions = []
+    with open(manifest_path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            instance_id = item["instance_id"]
+            if not instance_id.startswith("local"):
+                continue
+            gold_path = gold_sql_dir / f"{instance_id}.sql"
+            gold_sql = gold_path.read_text().strip() if gold_path.exists() else ""
+            questions.append(
+                Question(
+                    qid=instance_id,
+                    db_id=item["db"],
+                    question=item["question"],
+                    gold_sql=gold_sql,
+                    evidence=None,
+                    difficulty=None,
+                    benchmark="spider2-lite-local",
+                )
+            )
+    return questions
+
+
 LOADERS = {
     "bird": load_bird,
     "spider1": load_spider1,
     "spider2-snow": load_spider2_snow,
+    "spider2-lite-local": load_spider2_lite_local,
 }
