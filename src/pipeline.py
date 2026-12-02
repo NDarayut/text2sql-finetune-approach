@@ -48,9 +48,11 @@ from src.execution.base import SQLExecutor
 from src.execution.schema_introspection import DatabaseSchema, introspect
 from src.llm.client import LLMClient
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
+from src.schema_index.value_index import ValueIndex
 from src.writer.ddl_writer import (
     DEFAULT_N_GENERATE,
     DEFAULT_N_REVISE,
+    DEFAULT_MAX_TOKENS,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K_GROUPS,
     DDLSchemaCache,
@@ -70,8 +72,12 @@ def make_predict_fn(
     n_revise: int = DEFAULT_N_REVISE,
     top_k_groups: int = DEFAULT_TOP_K_GROUPS,
     temperature: float = DEFAULT_TEMPERATURE,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     schema_cache: dict[str, DatabaseSchema] | None = None,
     ddl_cache: DDLSchemaCache | None = None,
+    linker: str = "column",
+    value_indexes: dict[str, ValueIndex] | None = None,
+    value_hints: bool = False,
 ):
     """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
@@ -113,7 +119,11 @@ def make_predict_fn(
             n_revise=n_revise,
             top_k_groups=top_k_groups,
             temperature=temperature,
+            max_tokens=max_tokens,
             reviser_client=reviser_client,
+            linker=linker,
+            value_index=(value_indexes or {}).get(question.db_id),
+            value_hints=value_hints,
         )
         return (
             result.sql,

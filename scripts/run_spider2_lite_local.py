@@ -67,7 +67,7 @@ from src.execution.sqlite_adapter import SQLiteExecutor  # noqa: E402
 from src.llm.client import VLLMPool  # noqa: E402
 from src.pipeline import make_predict_fn  # noqa: E402
 from src.schema_index.embedding_index import SchemaEmbeddingIndex  # noqa: E402
-from src.writer.ddl_writer import DDLSchemaCache  # noqa: E402
+from src.writer.ddl_writer import DEFAULT_MAX_TOKENS, DDLSchemaCache  # noqa: E402
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, estimate_tokens  # noqa: E402
 
 BENCHMARK = "spider2-lite-local"
@@ -206,6 +206,17 @@ def main() -> None:
     parser.add_argument("--reviser-model", default=None)
     parser.add_argument("--reviser-urls", default=None)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                        help="writer generation budget; long-CoT writers (Arctic-Text2SQL-R1) "
+                             "need ~4096. The reviser's budget is unaffected.")
+    parser.add_argument("--harness", choices=["ours", "aicser"], default="ours",
+                        help="'aicser' swaps our pipeline for Aicser CE's unmodified "
+                             "text-to-SQL service (scripts/experiments/aicser_harness.py); "
+                             "data, model, scoring and outputs stay identical")
+    parser.add_argument("--linker", choices=["column", "table"], default="column",
+                        help="narrowing strategy when a schema exceeds --token-budget")
+    parser.add_argument("--value-hints", action="store_true",
+                        help="add question-matched database values to the writer prompt")
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
@@ -286,14 +297,31 @@ def main() -> None:
         reviser_client = VLLMPool(reviser_urls, model=args.reviser_model)
         print(f"reviser: {args.reviser_model} @ {', '.join(reviser_urls)}\n", flush=True)
 
+    value_indexes = None
+    if args.value_hints or args.linker == "table":
+        from src.schema_index.value_index import ValueIndex
+        value_indexes = {d: ValueIndex.build(executor.db_root / executor.db_path_template.format(db_id=d))
+                         for d in db_ids}
     predict_fn = make_predict_fn(
         writer_client=client,
         reviser_client=reviser_client,
         embedding_index=index,
         token_budget=args.token_budget,
+        max_tokens=args.max_tokens,
         schema_cache=schema_cache,
+        linker=args.linker,
+        value_indexes=value_indexes,
+        value_hints=args.value_hints,
         ddl_cache=ddl_cache,
     )
+    if args.harness == "aicser":
+        # Same served model, same questions, same scorer -- only the harness changes.
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments"))
+        from aicser_harness import HARNESS_ID, make_aicser_predict_fn
+        if args.reviser_model:
+            parser.error("--harness aicser is single-model; drop --reviser-model")
+        predict_fn = make_aicser_predict_fn(schema_cache, urls, served_model=args.writer_model)
+        print(f"harness: {HARNESS_ID}\n", flush=True)
 
     status_path = run_dir / "status.json"
     lock = threading.Lock()
@@ -307,6 +335,10 @@ def main() -> None:
         summary["workers"] = args.workers
         summary["replicas"] = urls
         summary["reviser_model"] = args.reviser_model
+        summary["harness"] = args.harness
+        summary["max_tokens"] = args.max_tokens
+        summary["linker"] = args.linker
+        summary["value_hints"] = args.value_hints
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         elapsed = time.time() - started
         rate = counter["new"] / max(1e-9, elapsed / 60)

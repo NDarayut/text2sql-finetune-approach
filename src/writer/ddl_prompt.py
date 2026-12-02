@@ -118,7 +118,9 @@ def format_schema_ddl(
                     continue
                 if from_col.lower() not in kept[table.name.lower()]:
                     continue
-                if ref_col.lower() not in kept[ref_table.lower()]:
+                # ref_col is None when the FK targets the referenced table's PK
+                # implicitly (SQLite allows omitting it); the table check suffices.
+                if ref_col is not None and ref_col.lower() not in kept[ref_table.lower()]:
                     continue
             lines.append(f'  FOREIGN KEY ("{from_col}") REFERENCES "{ref_table}"("{ref_col}"),')
 
@@ -135,13 +137,18 @@ DDL_SYSTEM_PROMPT = (
 )
 
 
-def ddl_sql_prompt(question: str, evidence: str | None, ddl: str) -> list[dict]:
+def ddl_sql_prompt(question: str, evidence: str | None, ddl: str,
+                   value_hints: str = "") -> list[dict]:
     """The paper's generation format: free-form reasoning inside <think>, the
-    final query alone inside <answer>. No JSON, no response_format."""
+    final query alone inside <answer>. No JSON, no response_format.
+
+    value_hints (schema_index.value_index.render_value_hints) is appended after
+    the schema when given; empty leaves the prompt byte-identical to before."""
     evidence_line = f"\nHint: {evidence}" if evidence else ""
+    hints_block = f"\n\n{value_hints}" if value_hints else ""
     user = f"""Database schema:
 
-{ddl}
+{ddl}{hints_block}
 
 Question: {question}{evidence_line}
 

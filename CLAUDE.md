@@ -44,6 +44,70 @@ Full leaderboard, kept up to date, with panel notes explaining every number:
 BIRD+Spider1-combined reviser is best on Spider1, trade-off is real and
 described in the leaderboard's panel notes.
 
+## Latest experiment (21 Aug) — top_k_groups 2 -> 3: NULL RESULT
+
+Raised `DEFAULT_TOP_K_GROUPS` (now `--top-k-groups` on `run_bird_dev.py`) from
+2 to 3 and ran full BIRD dev, plus **a fresh k=2 control in the same session**.
+
+| run | k | EX | oracle | lost-to-selection |
+|---|---|---|---|---|
+| `reviser_ab_sft` (stored, earlier session) | 2 | 56.13% | 71.06% | 229 |
+| `topk2_control` (fresh) | 2 | **54.76%** | 71.38% | 255 |
+| `topk3_full` | 3 | 54.43% | 68.64% | 218 |
+
+vs the fresh control: **-0.33pp overall** (115 fixed / 120 broken, McNemar
+p=0.79); affected population (>=3 groups, n=572) -1.2pp, p=0.59. Null.
+
+**BIRD dev run-to-run sigma is ~1.4pp.** Two identical-config runs differed by
+1.37pp. This is the most reusable finding here: several existing leaderboard
+deltas are smaller than this, so *single-run comparisons cannot resolve
+differences under ~2pp*. Always run a same-session control before attributing
+a 1-2pp delta to an intervention.
+
+**Methodological trap, cost me a wrong interim conclusion.** I first compared
+k=3 against the *stored* 56.13% run and read -1.7pp as a real effect, arguing
+the byte-identical (<=2-group) "noise floor" was ~0 so the loss had to be
+attributable to top_k. That reasoning is invalid: the <=2-group population is
+intrinsically low-variance (54% of it is unanimous — one result group, so
+revision never fires and there is nothing to be stochastic about), so its
+noise floor badly understates variance on exactly the multi-group questions
+where top_k acts. A noise floor measured on an unaffected population does not
+bound variance on the affected one.
+
+**Two real effects that cancel** — worth carrying forward:
+
+- k=3 *does* reach answers that were unreachable: lost-to-selection 255 -> 218.
+- k=3 *also* degrades revision quality: oracle EX 71.38% -> 68.64% against the
+  same fresh control. Oracle is computed over `candidate_sqls`, which has
+  revisions appended, so the reviser writes **worse SQL** when shown a third
+  candidate — not merely mis-picks among three.
+
+Read: the mechanism works, the adapter cannot absorb it. The reviser LoRA was
+SFT'd exclusively on two-candidate prompts, so a third block is out of
+distribution. The ~128-question upside population is still real; reaching it
+needs a reviser trained on **mixed 2- and 3-candidate prompts** — a training
+run, not an eval run. Do not re-run the eval-only version of this.
+
+Precondition check that made this experiment worth running (free, from stored
+`stage_trace` group counts — no GPU):
+
+| population | has >=3 groups |
+|---|---|
+| lost to selection (229) | 128 (55.9%) |
+| currently correct (861) | 154 (17.9%) |
+
+Risk:upside 1.20:1, vs 3.3:1 for teacher distillation. Correct answers are
+disproportionately unanimous and so never reach revision to be broken. This
+kind of precondition check costs minutes and should precede any GPU spend.
+
+Tooling added: `--top-k-groups` on `run_bird_dev.py` (recorded into
+`summary.json`); `merge_revision_prompt` prose is now count-aware (it
+previously hardcoded "Two different SQL queries" / "if both are wrong" while
+rendering candidate blocks in a loop — at k=3 the model got three candidates
+under text insisting there were two). The n=2 rendering is verified
+byte-identical to the pre-change version, so older runs stay comparable.
+`scripts/experiments/compare_topk.py` does the paired McNemar comparison.
+
 ## Latest experiment (20 Aug) — teacher-distillation ceiling: NO-GO
 
 Before spending GPU time distilling reasoning traces from a frontier teacher

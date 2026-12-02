@@ -47,6 +47,7 @@ from src.writer.ddl_prompt import (
     format_schema_ddl,
     parse_think_answer,
 )
+from src.schema_index.value_index import ValueIndex, render_value_hints
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, fit_schema_to_budget
 from src.writer.types import WriterResult
 
@@ -215,6 +216,16 @@ def merge_revision_prompt(
     this stage exists is that the leader is sometimes wrong.
     """
     evidence_line = f"\nHint: {evidence}" if evidence else ""
+    # The prose has to agree with how many candidates are actually rendered.
+    # Showing three blocks under text that says "two" is a contradiction the
+    # model has to resolve before it can even start comparing, and it would
+    # confound any measurement of what the extra candidate is worth. The n=2
+    # wording is reproduced exactly, so runs at the default stay comparable
+    # with every result recorded before this became configurable.
+    count_word = {2: "Two", 3: "Three", 4: "Four", 5: "Five",
+                  6: "Six", 7: "Seven", 8: "Eight"}.get(len(groups), str(len(groups)))
+    compare_phrase = "the two candidates" if len(groups) == 2 else "the candidates"
+    all_wrong_phrase = "both are wrong" if len(groups) == 2 else "all of them are wrong"
     blocks = []
     for i, group in enumerate(groups, 1):
         blocks.append(
@@ -230,18 +241,18 @@ def merge_revision_prompt(
 
 Question: {question}{evidence_line}
 
-Two different SQL queries were written for this question. They return different \
-results, so at most one of them is right:
+{count_word} different SQL queries were written for this question. They return \
+different results, so at most one of them is right:
 
 {candidates_text}
 
-Compare the two candidates against the question and against the rows each one \
+Compare {compare_phrase} against the question and against the rows each one \
 actually returned. Work out which interpretation the question asks for -- check \
 the join path, the filters, the aggregation, and whether the number of rows \
 returned matches what the question wants. Reason inside <think> </think> tags.
 
 Then give the single correct SQLite query inside <answer> </answer> tags. It may \
-be one of the candidates unchanged, or a corrected query if both are wrong.
+be one of the candidates unchanged, or a corrected query if {all_wrong_phrase}.
 
 <think>"""
     return [
@@ -279,6 +290,9 @@ def run_ddl_writer(
     temperature: float = DEFAULT_TEMPERATURE,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     reviser_client: LLMClient | None = None,
+    linker: str = "column",
+    value_index: ValueIndex | None = None,
+    value_hints: bool = False,
 ) -> WriterResult:
     """DDL in, repaired SQL out, via CSC-SQL's corrective self-consistency.
 
@@ -318,18 +332,31 @@ def run_ddl_writer(
         embedding_index=embedding_index,
         token_budget=token_budget,
         retrieval_top_k=retrieval_top_k,
+        linker=linker,
+        value_index=value_index,
     )
     stage_trace.append(note)
     schema_text = cache.render(schema, final_schema)
     repair_scope = _effective_schema(schema, final_schema)
 
-    def generate(messages: list[dict], n: int, model: LLMClient | None = None) -> list[str]:
+    # Value-level linking for the writer: cells the question names, spelled as
+    # stored, restricted to what the writer can see. Off by default.
+    hints_text = ""
+    if value_hints and value_index is not None:
+        visible = {t.lower(): {c.lower() for c in cols} for t, cols in repair_scope.items()}
+        hits = [h for h in value_index.match(question, evidence, top_k=10)
+                if h.column.lower() in visible.get(h.table.lower(), ())]
+        hints_text = render_value_hints(hits)
+        stage_trace.append(f"value_hints:{len(hits)}")
+
+    def generate(messages: list[dict], n: int, model: LLMClient | None = None,
+                 token_cap: int | None = None) -> list[str]:
         response = (model or client).chat(
             messages,
             # a single sample has nothing to be diverse against, so take the
             # mode of the distribution rather than a draw from it
             temperature=temperature if n > 1 else 0.0,
-            max_tokens=max_tokens,
+            max_tokens=token_cap or max_tokens,
             n=n,
         )
         out = []
@@ -343,7 +370,7 @@ def run_ddl_writer(
         return out
 
     # Stage 1 -- sample and group
-    sampled = generate(ddl_sql_prompt(question, evidence, schema_text), n_generate)
+    sampled = generate(ddl_sql_prompt(question, evidence, schema_text, hints_text), n_generate)
     calls += 1
     groups, candidates = group_by_result(sampled, executor, schema.db_id)
     stage_trace.append(
@@ -379,6 +406,10 @@ def run_ddl_writer(
     revisions = generate(
         merge_revision_prompt(question, evidence, schema_text, top), n_revise,
         model=reviser,
+        # max_tokens sizes the *writer's* reasoning budget (a long-CoT writer
+        # such as Arctic-Text2SQL-R1 needs ~4K). The reviser keeps the budget it
+        # was trained and measured at, so swapping writers changes one thing.
+        token_cap=DEFAULT_MAX_TOKENS,
     )
     calls += 1
     for sql in revisions:

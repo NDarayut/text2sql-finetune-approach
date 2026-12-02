@@ -55,7 +55,7 @@ from src.execution.sqlite_adapter import SQLiteExecutor  # noqa: E402
 from src.llm.client import VLLMPool  # noqa: E402
 from src.pipeline import make_predict_fn  # noqa: E402
 from src.schema_index.embedding_index import SchemaEmbeddingIndex  # noqa: E402
-from src.writer.ddl_writer import DDLSchemaCache  # noqa: E402
+from src.writer.ddl_writer import DEFAULT_MAX_TOKENS, DEFAULT_TOP_K_GROUPS, DDLSchemaCache  # noqa: E402
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET  # noqa: E402
 
 WARM_CACHE = Path("data/cache")
@@ -133,9 +133,31 @@ def main() -> None:
     parser.add_argument("--reviser-urls", default=None,
                         help="comma-separated vLLM replicas for --reviser-model; "
                              "required if --reviser-model is set")
+    parser.add_argument("--top-k-groups", type=int, default=DEFAULT_TOP_K_GROUPS,
+                        help="how many distinct-result candidate groups the merge "
+                             "prompt shows the reviser. Raising it lets the reviser "
+                             "see answers that currently never reach it, at the cost "
+                             "of a longer prompt and more ways to be confused.")
     parser.add_argument("--workers", type=int, default=8,
                         help="questions in flight at once; keeps the GPUs fed while "
                              "other questions execute SQL and score")
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                        help="writer generation budget. The default fits our writer's "
+                             "~500-token reasoning; long-CoT writers (Arctic-Text2SQL-R1) "
+                             "need ~4096 or their answers are truncated away. The "
+                             "reviser's budget is unaffected.")
+    parser.add_argument("--harness", choices=["ours", "aicser", "arctic-native"], default="ours",
+                        help="'aicser' swaps our pipeline for Aicser CE's unmodified "
+                             "text-to-SQL service (scripts/experiments/aicser_harness.py); "
+                             "data, model, scoring and outputs stay identical")
+    parser.add_argument("--linker", choices=["column", "table"], default="column",
+                        help="narrowing strategy when a schema exceeds --token-budget: "
+                             "top-k columns (default) or the budget-filling table linker")
+    parser.add_argument("--mega", action="store_true",
+                        help="stress setting: present each dev database together with all "
+                             "522 BIRD-train tables as distractors (scripts/experiments/mega_schema.py)")
+    parser.add_argument("--value-hints", action="store_true",
+                        help="add question-matched database values to the writer prompt")
     parser.add_argument("--no-resume", action="store_true", help="discard prior predictions")
     args = parser.parse_args()
 
@@ -157,14 +179,35 @@ def main() -> None:
         print(f"resuming: {len(done)} questions already answered\n")
 
     executor = SQLiteExecutor(SQLITE_ROOT)
-    # Indexing every dev database is only needed when a schema can overflow the
-    # budget; on BIRD nothing does, but building it keeps the retrieval fallback
-    # available rather than silently absent.
-    index = SchemaEmbeddingIndex(persist_dir=INDEX_DIR, collection_name=COLLECTION)
     schema_cache = {}
-    for db_id in db_ids:
-        schema_cache[db_id] = introspect(executor, db_id)
-        index.index_schema(schema_cache[db_id])
+    value_indexes = None
+    mega_values = None
+    if args.mega:
+        # ~530-table schemas: target + every BIRD-train table, shuffled. The SQL
+        # still runs against the real target database.
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments"))
+        from mega_schema import build_all, index_megas
+        megas = build_all(db_ids)
+        index = index_megas(megas)
+        mega_values = {}
+        value_indexes = {}
+        for db_id, (mega, values, vidx, _src) in megas.items():
+            schema_cache[db_id] = mega
+            mega_values[db_id] = values
+            value_indexes[db_id] = vidx
+        print(f"mega schemas: " + ", ".join(
+            f"{d}={len(m.tables)}t" for d, (m, *_r) in megas.items()), flush=True)
+    else:
+        # Indexing every dev database is only needed when a schema can overflow the
+        # budget; on BIRD nothing does, but building it keeps the retrieval fallback
+        # available rather than silently absent.
+        index = SchemaEmbeddingIndex(persist_dir=INDEX_DIR, collection_name=COLLECTION)
+        for db_id in db_ids:
+            schema_cache[db_id] = introspect(executor, db_id)
+            index.index_schema(schema_cache[db_id])
+        if args.value_hints or args.linker == "table":
+            from src.schema_index.value_index import ValueIndex
+            value_indexes = {d: ValueIndex.build(Path(SQLITE_ROOT) / d / f"{d}.sqlite") for d in db_ids}
     print(f"indexed {len(db_ids)} databases")
 
     # --- warm the distinct-value scans before any worker starts ---------------
@@ -175,7 +218,12 @@ def main() -> None:
     WARM_CACHE.mkdir(parents=True, exist_ok=True)
     ddl_cache = DDLSchemaCache(executor, sample_values=3)
     cache_file = WARM_CACHE / f"distinct_values_s{3}.pkl"
-    if cache_file.exists():
+    if mega_values is not None:
+        # Mega values come from mega_schema's own cache; never let them reach
+        # the shared per-database file that normal runs load.
+        ddl_cache._values.update(mega_values)
+        cache_file = WARM_CACHE / "mega" / "runner_values_unused.pkl"
+    elif cache_file.exists():
         try:
             ddl_cache._values.update(pickle.loads(cache_file.read_bytes()))
         except Exception:
@@ -209,9 +257,32 @@ def main() -> None:
         reviser_client=reviser_client,
         embedding_index=index,
         token_budget=args.token_budget,
+        top_k_groups=args.top_k_groups,
+        max_tokens=args.max_tokens,
         schema_cache=schema_cache,   # pre-warmed, read-only, shared
         ddl_cache=ddl_cache,         # pre-warmed, read-only, shared
+        linker=args.linker,
+        value_indexes=value_indexes,
+        value_hints=args.value_hints,
     )
+    if args.harness == "aicser":
+        # Same served model, same questions, same scorer -- only the harness changes.
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments"))
+        from aicser_harness import HARNESS_ID, make_aicser_predict_fn
+        if args.reviser_model:
+            parser.error("--harness aicser is single-model; drop --reviser-model")
+        predict_fn = make_aicser_predict_fn(schema_cache, urls, served_model=args.writer_model)
+        print(f"harness: {HARNESS_ID}\n", flush=True)
+    elif args.harness == "arctic-native":
+        # The model's own published inference recipe, as a reference point for
+        # what our harness adds or costs it. Single model, single greedy call.
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments"))
+        from arctic_native import make_arctic_native_predict_fn
+        if args.reviser_model:
+            parser.error("--harness arctic-native is single-model; drop --reviser-model")
+        predict_fn = make_arctic_native_predict_fn(
+            client, schema_cache, ddl_cache, max_tokens=args.max_tokens)
+        print("harness: arctic-native (published prompt, greedy, 1 call)\n", flush=True)
 
     status_path = run_dir / "status.json"
     lock = threading.Lock()
@@ -227,6 +298,13 @@ def main() -> None:
         summary["workers"] = args.workers
         summary["replicas"] = urls
         summary["reviser_model"] = args.reviser_model  # None => writer served both roles
+        summary["harness"] = args.harness
+        summary["top_k_groups"] = args.top_k_groups
+        summary["max_tokens"] = args.max_tokens
+        summary["token_budget"] = args.token_budget
+        summary["linker"] = args.linker
+        summary["mega"] = args.mega
+        summary["value_hints"] = args.value_hints
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
         elapsed = time.time() - started
         rate = counter["new"] / max(1e-9, elapsed / 60)

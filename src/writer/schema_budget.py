@@ -20,9 +20,36 @@ keys it was meant to find are read straight off the schema.
 
 from __future__ import annotations
 
+import threading
+
 from src.execution.schema_introspection import DatabaseSchema
 from src.schema_index.embedding_index import SchemaEmbeddingIndex
 from src.schema_index.linking import retrieval_only_schema
+from src.schema_index.table_linker import link_tables_to_budget, table_token_costs
+from src.schema_index.value_index import ValueIndex
+
+# Narrowing strategies. "column" is the original top-k-columns path and stays
+# the default; "table" is the budget-filling table-level linker
+# (schema_index.table_linker), selected explicitly until measured end to end.
+LINKERS = ("column", "table")
+
+# Per-schema memo: the full-schema token count and per-table costs depend only
+# on the schema, not the question, so pay them once per database instead of
+# per question. Keyed by id() -- schemas live for the whole run in the
+# runners' schema_cache.
+_memo: dict[tuple[int, str], object] = {}
+_memo_lock = threading.Lock()
+
+
+def _memoized(schema: DatabaseSchema, key: str, compute):
+    k = (id(schema), key)
+    with _memo_lock:
+        if k in _memo:
+            return _memo[k]
+    value = compute()
+    with _memo_lock:
+        _memo.setdefault(k, value)
+        return _memo[k]
 
 # Leaves room in a 16k context for the question, the reasoning the writer emits
 # (~500 tokens measured on arm D) and a margin for the chat template.
@@ -63,6 +90,8 @@ def fit_schema_to_budget(
     embedding_index: SchemaEmbeddingIndex | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     retrieval_top_k: int = 25,
+    linker: str = "column",
+    value_index: ValueIndex | None = None,
 ) -> tuple[dict[str, list[str]] | None, str]:
     """Returns (final_schema, trace_note).
 
@@ -75,8 +104,7 @@ def fit_schema_to_budget(
     (e.g. a lambda closing over ddl_prompt.format_schema_ddl), so the budget is
     measured against the real prompt text rather than an approximation of it.
     """
-    full_text = render(None)
-    full_tokens = estimate_tokens(full_text)
+    full_tokens = _memoized(schema, "full", lambda: estimate_tokens(render(None)))
     if full_tokens <= token_budget:
         return None, f"schema:full:{full_tokens}tok"
 
@@ -86,6 +114,18 @@ def fit_schema_to_budget(
         # the gold table is a worse failure than an overlong prompt, which at
         # least fails loudly at the server.
         return None, f"schema:over_budget_no_index:{full_tokens}tok"
+
+    if linker == "table":
+        costs = _memoized(schema, "table_costs",
+                          lambda: table_token_costs(schema, render, estimate_tokens))
+        narrowed, _hits, note = link_tables_to_budget(
+            schema=schema, question=question, evidence=evidence,
+            embedding_index=embedding_index, table_costs=costs,
+            token_budget=token_budget, value_index=value_index,
+        )
+        return narrowed, f"{note}:from:{full_tokens}tok"
+    if linker != "column":
+        raise ValueError(f"unknown linker {linker!r}; expected one of {LINKERS}")
 
     narrowed = retrieval_only_schema(
         schema=schema,
