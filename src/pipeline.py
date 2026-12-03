@@ -78,6 +78,7 @@ def make_predict_fn(
     linker: str = "column",
     value_indexes: dict[str, ValueIndex] | None = None,
     value_hints: bool = False,
+    n_first: int = 0,
 ):
     """Returns predict_fn(question, executor) -> (sql, num_calls, num_rounds, trace, candidates).
 
@@ -124,6 +125,7 @@ def make_predict_fn(
             linker=linker,
             value_index=(value_indexes or {}).get(question.db_id),
             value_hints=value_hints,
+            n_first=n_first,
         )
         return (
             result.sql,

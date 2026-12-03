@@ -12,22 +12,41 @@ assuming a script exists elsewhere; some were restored from the orphan
 
 ## The pipeline, in one line
 
-Writer (Qwen2.5-Coder-7B-Instruct, 4-bit AWQ) generates candidate SQL against
-a rendered DDL schema; a reviser (Qwen2.5-Coder-3B-Instruct + LoRA) merges/
-picks between two candidates. Both served via vLLM, `--served-model-name
-writer` / `reviser`, talked to through `src/llm/client.py`.
+Writer (**Snowflake/Arctic-Text2SQL-R1-7B**, FP8, since Dec 2026; previously
+our own Qwen2.5-Coder-7B-Instruct AWQ + SFT) generates 8 candidate SQLs against
+a rendered DDL schema; candidates are grouped by executed result and a reviser
+(Qwen2.5-Coder-3B-Instruct + LoRA) merges/picks between the top two groups.
+Both served via vLLM as `arctic` / `reviser`, talked to through
+`src/llm/client.py`.
 
-Serving:
+Serving (default stack, matches the runners' defaults so they need no flags):
 ```bash
-scripts/serve_writer.sh                          # GPU 1 by default, port 8000
-CUDA_VISIBLE_DEVICES=0 ... vllm serve ... --port 8000   # or pin GPU 0 manually — see below
-ADAPTER=out/<reviser-dir> GPU=1 PORT=8001 scripts/serve_reviser_sft.sh
+sudo nvidia-smi -i 1 -pl 200          # GPU1 spikes past 80C at its stock 285 W
+BENCH=bird scripts/serve_stack.sh     # Arctic GPU0:8000 + out/sft-reviser GPU1:8001
+BENCH=spider1 scripts/serve_stack.sh  # ... with out/sft-reviser-combined
+uv run python scripts/run_bird_dev.py --run-name <name>
 ```
-`scripts/serve_writer.sh` and `scripts/serve_writer_sft.sh` hardcode
-`CUDA_VISIBLE_DEVICES=1`; `scripts/serve_writer_gpu0.sh` is a GPU-0 replica but
-listens on port 8001 (conflicts with the reviser's default port) — when both
-need pinning to specific GPUs, it's often simplest to invoke `vllm serve`
-directly rather than fight the scripts' hardcoded GPU assignments.
+Individual servers: `scripts/serve_arctic.sh`, `ADAPTER=out/<dir> GPU=1
+scripts/serve_reviser_sft.sh`. The old writer scripts (`serve_writer*.sh`)
+hardcode GPUs/ports and are only needed to reproduce pre-Arctic runs (pass
+`--writer-model writer --max-tokens 1024` to the runners for those).
+
+### Speed defaults (Dec 2026) and why
+
+| setting | value | evidence |
+|---|---|---|
+| writer `max_tokens` | 1536 (reviser stays 1024) | Arctic's answers avg ~485 tok; >4K outputs are repetition loops with no `<answer>` that held the batch for minutes |
+| vLLM | CUDA graphs (`EAGER=1` to disable) | ~1.6x on top of the token cap |
+| `--workers` | 16 | GPU not saturated at 8 |
+| exec memo | identical candidate SQL executed once | free |
+| adaptive sampling (`--adaptive-k`) | **off** | simulated -28% samples, but the second round adds latency; measured slower at 8 and 16 workers |
+| n-gram spec decoding (`SPEC=ngram`) | **off** | 22.7% acceptance, half the throughput under load |
+
+First 200 BIRD q: 8.9 -> 28.4 q/min (3.2x). Full runs vs eager/4096/8 workers:
+BIRD 59.32% -> 59.91% (90 fixed / 81 broken, McNemar p=0.54), 118 -> 44 min;
+Spider2-Lite 20/135 -> 20/135 (6/6), 36 -> 17 min. Ladder:
+`scripts/experiments/speed_ladder.sh`; GPU temperature guard (software,
+insufficient on its own -- peaked 88C): `scripts/gpu_temp_guard.sh`.
 
 ## Current best results (as of 20 Aug 2026)
 

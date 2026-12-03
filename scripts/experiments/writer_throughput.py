@@ -35,6 +35,7 @@ def main() -> None:
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--model", default="writer-base")
     ap.add_argument("--label", default="")
+    ap.add_argument("--max-tokens", type=int, default=1536)
     args = ap.parse_args()
 
     qs = load_bird("data/bird")
@@ -51,7 +52,7 @@ def main() -> None:
         t0 = time.time()
         r = requests.post(f"{args.url}/v1/chat/completions", json={
             "model": args.model, "messages": msgs, "n": 8, "temperature": 0.8,
-            "max_tokens": 1024, "seed": 0}, timeout=900)
+            "max_tokens": args.max_tokens, "seed": 0}, timeout=900)
         r.raise_for_status()
         return r.json()["usage"]["completion_tokens"], time.time() - t0
 

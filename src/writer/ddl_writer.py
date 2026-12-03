@@ -51,7 +51,14 @@ from src.schema_index.value_index import ValueIndex, render_value_hints
 from src.writer.schema_budget import DEFAULT_TOKEN_BUDGET, fit_schema_to_budget
 from src.writer.types import WriterResult
 
-DEFAULT_MAX_TOKENS = 1024  # arm D's reasoning measured ~500 tokens
+# Writer budget, sized for Arctic-Text2SQL-R1-7B: its finished answers average
+# ~485 tokens and almost all end under 1,000 (only 9 of 20,928 BIRD samples
+# finished between 2K and 4K). What runs past this is a repetition loop with no
+# <answer>, which held a 4,096 budget for minutes. 1,536 matched 4,096 on BIRD
+# (59.9 vs 59.3, p=0.54) and Spider2-Lite (20/135 both) at 2.2-2.6x the speed.
+DEFAULT_MAX_TOKENS = 1536
+# Reviser budget: the one its LoRA was trained and measured at.
+REVISER_MAX_TOKENS = 1024
 
 # CSC-SQL's defaults (arXiv:2505.13271): N=8 samples, M=8 revisions, top-2
 # groups (their Table 5 finds 2 beats 1 and 3), temperature 0.8.
@@ -138,7 +145,7 @@ class ResultGroup:
 
 
 def group_by_result(
-    sqls: list[str], executor: SQLExecutor, db_id: str
+    sqls: list[str], executor: SQLExecutor, db_id: str, memo: dict | None = None
 ) -> tuple[list[ResultGroup], list[str]]:
     """Groups candidates by executed result, largest group first.
 
@@ -150,6 +157,9 @@ def group_by_result(
 
     Returns (groups, every distinct SQL seen) -- the second is what the harness
     scores for oracle-over-candidates.
+
+    memo, when given, maps SQL -> result and is read and filled, so a caller
+    grouping a growing sample (adaptive sampling) executes each query once.
     """
     candidates: list[str] = []
     counts: Counter = Counter()
@@ -162,7 +172,12 @@ def group_by_result(
             continue
         if sql not in candidates:
             candidates.append(sql)
-        result = executor.execute(sql, db_id=db_id)
+        if memo is not None and sql in memo:
+            result = memo[sql]
+        else:
+            result = executor.execute(sql, db_id=db_id)
+            if memo is not None:
+                memo[sql] = result
         if not result.success:
             continue
         signature = _result_signature(result)
@@ -293,6 +308,7 @@ def run_ddl_writer(
     linker: str = "column",
     value_index: ValueIndex | None = None,
     value_hints: bool = False,
+    n_first: int = 0,
 ) -> WriterResult:
     """DDL in, repaired SQL out, via CSC-SQL's corrective self-consistency.
 
@@ -370,9 +386,35 @@ def run_ddl_writer(
         return out
 
     # Stage 1 -- sample and group
-    sampled = generate(ddl_sql_prompt(question, evidence, schema_text, hints_text), n_generate)
+    writer_prompt = ddl_sql_prompt(question, evidence, schema_text, hints_text)
+    if 0 < n_first < n_generate:
+        # Adaptive self-consistency: draw n_first samples; if every one parses,
+        # executes and returns the same rows, the remaining samples could only
+        # join that group or form a minority -- answer now and skip them (and
+        # revision, which needs two groups). Otherwise draw the rest and carry
+        # on exactly as with n_generate up front. Simulated on the stored
+        # Arctic BIRD run (scripts/experiments/adaptive_sampling_sim.py,
+        # k=4): stops on 56% of questions, EX +0.13pp (+19/-17), 28% fewer
+        # writer samples.
+        sampled = generate(writer_prompt, n_first)
+        calls += 1
+        executed: dict = {}
+        groups, candidates = group_by_result(sampled, executor, schema.db_id, executed)
+        if len(sampled) == n_first and len(groups) == 1 and groups[0].votes == n_first:
+            stage_trace.append(f"csc:sampled{n_first}/{n_first}:groups1:[{n_first}]")
+            stage_trace.append("csc:adaptive_stop:skipped_rest_and_revision")
+            return WriterResult(
+                sql=groups[0].sql, confirmed=True, num_llm_calls=calls,
+                num_exploration_rounds=1, stage_trace=stage_trace,
+                candidate_sqls=candidates,
+            )
+        sampled += generate(writer_prompt, n_generate - n_first)
+    else:
+        # identical SQL strings are common when samples agree: run each once
+        executed = {}
+        sampled = generate(writer_prompt, n_generate)
     calls += 1
-    groups, candidates = group_by_result(sampled, executor, schema.db_id)
+    groups, candidates = group_by_result(sampled, executor, schema.db_id, executed)
     stage_trace.append(
         f"csc:sampled{len(sampled)}/{n_generate}:groups{len(groups)}"
         f":{[g.votes for g in groups]}"
@@ -406,10 +448,9 @@ def run_ddl_writer(
     revisions = generate(
         merge_revision_prompt(question, evidence, schema_text, top), n_revise,
         model=reviser,
-        # max_tokens sizes the *writer's* reasoning budget (a long-CoT writer
-        # such as Arctic-Text2SQL-R1 needs ~4K). The reviser keeps the budget it
-        # was trained and measured at, so swapping writers changes one thing.
-        token_cap=DEFAULT_MAX_TOKENS,
+        # max_tokens sizes the *writer's* reasoning budget; the reviser keeps
+        # the budget it was trained and measured at.
+        token_cap=REVISER_MAX_TOKENS,
     )
     calls += 1
     for sql in revisions:

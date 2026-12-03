@@ -201,14 +201,23 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="first N questions; 0 = all 135")
     parser.add_argument("--run-name", default="spider2_lite_local")
     parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET)
-    parser.add_argument("--writer-model", default="writer-base")
+    parser.add_argument("--writer-model", default="arctic",
+                        help="served name of the writer (scripts/serve_arctic.sh)")
     parser.add_argument("--writer-urls", default="http://localhost:8000")
-    parser.add_argument("--reviser-model", default=None)
-    parser.add_argument("--reviser-urls", default=None)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--reviser-model", default="reviser",
+                        help="model name for the merge-revision call: 'reviser' "
+                             "(scripts/serve_reviser_sft.sh). 'none' = the writer "
+                             "serves both roles.")
+    parser.add_argument("--reviser-urls", default="http://localhost:8001",
+                        help="comma-separated vLLM replicas for --reviser-model")
+    parser.add_argument("--adaptive-k", type=int, default=0,
+                        help="adaptive sampling: draw K writer samples first and stop if they "
+                             "all return the same rows; 0 = off (draw all 8 at once)")
+    parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
-                        help="writer generation budget; long-CoT writers (Arctic-Text2SQL-R1) "
-                             "need ~4096. The reviser's budget is unaffected.")
+                        help="writer generation budget; the default stops Arctic's rare runaway "
+                             "repetition loops without truncating real answers. "
+                             "The reviser's budget is unaffected.")
     parser.add_argument("--harness", choices=["ours", "aicser"], default="ours",
                         help="'aicser' swaps our pipeline for Aicser CE's unmodified "
                              "text-to-SQL service (scripts/experiments/aicser_harness.py); "
@@ -219,6 +228,8 @@ def main() -> None:
                         help="add question-matched database values to the writer prompt")
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
+    if args.reviser_model in ("none", ""):
+        args.reviser_model = None
 
     questions = load_spider2_lite_local(DATA_DIR)
     if args.limit:
@@ -308,6 +319,7 @@ def main() -> None:
         embedding_index=index,
         token_budget=args.token_budget,
         max_tokens=args.max_tokens,
+        n_first=args.adaptive_k,
         schema_cache=schema_cache,
         linker=args.linker,
         value_indexes=value_indexes,
@@ -337,6 +349,7 @@ def main() -> None:
         summary["reviser_model"] = args.reviser_model
         summary["harness"] = args.harness
         summary["max_tokens"] = args.max_tokens
+        summary["adaptive_k"] = args.adaptive_k
         summary["linker"] = args.linker
         summary["value_hints"] = args.value_hints
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
