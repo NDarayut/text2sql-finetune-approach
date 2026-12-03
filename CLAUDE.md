@@ -44,7 +44,15 @@ hardcode GPUs/ports and are only needed to reproduce pre-Arctic runs (pass
 
 First 200 BIRD q: 8.9 -> 28.4 q/min (3.2x). Full runs vs eager/4096/8 workers:
 BIRD 59.32% -> 59.91% (90 fixed / 81 broken, McNemar p=0.54), 118 -> 44 min;
-Spider2-Lite 20/135 -> 20/135 (6/6), 36 -> 17 min. Ladder:
+Spider2-Lite 20/135 -> 20/135 (6/6), 36 -> 17 min.
+Spider1 official test-suite 79.9% -> 78.2% (36 fixed / 53 broken, p=0.089,
+paired per question via eval/vendor/exec_eval.eval_exec_match); in-loop
+82.8 -> 82.4 (22/26, p=0.67). Not the token cap: 3/1,034 questions had a
+sample without <answer> in both runs. Spider1 run-to-run sigma is unmeasured.
+
+GPU1 heat: with the 200 W cap and 16 workers the reviser GPU still touched
+81C once; 4 workers stayed <=76C. Public repo: github.com/netra-ai-lab/
+Netra-Text2SQL a0cfdbf carries this config (README, figures, results/). Ladder:
 `scripts/experiments/speed_ladder.sh`; GPU temperature guard (software,
 insufficient on its own -- peaked 88C): `scripts/gpu_temp_guard.sh`.
 
